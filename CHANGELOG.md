@@ -2,6 +2,8 @@
 
 ## 0.5.1
 
+First release for public distribution.
+
 - License the Bridge code under MIT and include both project and bundled third-party license notices in the distribution.
 - Add a standalone Debian 12 and 13 installer that verifies release archives and reuses the existing updater and rollback.
 - Use a separate verified Python 3.13 runtime on Debian 12 and make it accessible to the service account.

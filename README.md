@@ -19,7 +19,7 @@ On the target host or container, run this command as root after the repository i
 apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /root/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /root/tapo-bridge-install.sh
 ```
 
-The installer selects the latest stable release from 0.5.0 onward, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /root/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
+The installer selects the latest stable release, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /root/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
 
 The default listener is `http://127.0.0.1:8080/`. To open it from another computer, forward the port from a trusted SSH connection and open that URL on your workstation.
 
@@ -42,7 +42,7 @@ To install the PWA, open the bridge through HTTPS or loopback in Chrome or Edge 
 
 ## Update, rollback and removal
 
-Rerun the same installer to update. An already current installation is reused and its health is verified. Upgrades keep the database, secrets and selected compatible OnTapo version. Use **Settings → OnTapo library** to manage that dependency independently. [OnTapo management](docs/ontapo-updates.md)
+Rerun the same installer to update an existing 0.5.0 or later installation. An already current installation is reused and its health is verified. Upgrades keep the database, secrets and selected compatible OnTapo version. Use **Settings → OnTapo library** to manage that dependency independently. [OnTapo management](docs/ontapo-updates.md)
 
 ```sh
 bash /root/tapo-bridge-install.sh --rollback
@@ -60,7 +60,7 @@ To restore, install a compatible release first. Stop the same units, restore tho
 
 ## Tested scope and limitations
 
-- Public support starts with Bridge 0.5.0. Earlier tags and releases are internal development records.
+- Bridge 0.5.1 is the first public release. Earlier tags and releases are internal development records.
 - Automated tests exercise the supported UI and media pipeline with simulated cloud services, including Chromium and WebKit. Upstream verified microSD retrieval without Tapo Care on TC65. Camera hardware revision, firmware, region and account role can affect results. C520WS V2 and shared-access behavior still require acceptance on the target device.
 - OnTapo provides only the latest alarm. Bridge recognizes the confirmed `motion` value and labels other values unknown. Video readiness comes from the microSD recording index. PTZ and related controls depend on reported capabilities and cloud permissions. [Capability matrix](docs/ontapo-api.md) · [Recording detection](docs/recordings.md)
 - TP-Link cloud behavior can change. Protect access to the interface and use only accounts and cameras you are authorized to access. See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
