@@ -71,7 +71,7 @@ scp "${opts[@]}" -P 12222 "$dist/install.sh" "$dist/install.sh.sha256" "$dist/$a
     tapotest@127.0.0.1:release/
 scp "${opts[@]}" -P 12222 "$guest_test" tapotest@127.0.0.1:release/
 if [[ $scenario == upgrade ]]; then
-    scp "${opts[@]}" -P 12222 "$baseline/install-051.sh" "$baseline/tapo-cloud-bridge-v0.5.1.tar.gz" "$baseline/BASELINE-SHA256SUMS" tapotest@127.0.0.1:release/
+    scp "${opts[@]}" -P 12222 "$baseline/install-052.sh" "$baseline/tapo-cloud-bridge-v0.5.2.tar.gz" "$baseline/BASELINE-SHA256SUMS" tapotest@127.0.0.1:release/
 fi
 in_guest() { remote sudo bash /home/tapotest/release/ci-systemd-guest.sh "$scenario" "$1" "$archive" "$version"; }
 in_guest install
@@ -80,7 +80,7 @@ guest_ip=$(remote "ip -o -4 addr show scope global | awk 'NR == 1 {sub(\"/.*\", 
 verify_lan() {
     local url=http://127.0.0.1:18080
     curl -fsS --noproxy '*' --retry 12 --retry-connrefused -H "Host: $guest_ip:8080" "$url/healthz" >/dev/null
-    [[ $(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $guest_ip:8080" "$url/api/overview") == 401 ]]
+    [[ $(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $guest_ip:8080" -H "X-Tapo-Request: 1" "$url/api/overview") == 401 ]]
     # CI-only synthetic credential flows directly over SSH into the client
     # process, never into its arguments, output, runner files or Actions logs.
     # HTTP crosses the forwarded guest interface, not the guest loopback.
@@ -125,5 +125,9 @@ boot=$(remote cat /proc/sys/kernel/random/boot_id)
 remote 'sudo systemctl reboot --no-block' || true
 online "$boot"
 in_guest rebooted
-if [[ $scenario == fresh ]]; then verify_lan; fi
+if [[ $scenario == fresh ]]; then
+    verify_lan
+    in_guest web-update
+    verify_lan
+fi
 echo "PASS: Debian 13 systemd $scenario acceptance (1 CPU, 512 MiB, 4 GiB)."

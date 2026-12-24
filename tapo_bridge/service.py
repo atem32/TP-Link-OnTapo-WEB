@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import random
 import shutil
 import time
@@ -6,6 +8,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .alarms import CameraAlarms, video_caption
+from .config import telegram_routes
 from .errors import BridgeError
 from .telegram import PUBLIC
 
@@ -37,6 +40,8 @@ class Service:
         self.telegram_lock = asyncio.Lock()
         self.next_cleanup = 0
         self.maintenance = None
+        self._route_signature = None
+        self._route_mismatch = False
 
     def sweep(self, *, startup=False):
         for path in self.media.path.iterdir():
@@ -276,141 +281,211 @@ class Service:
     def telegram_base(config):
         return config["address"] if config["mode"] == "local" else PUBLIC
 
-    async def send_alert(self, token, route, base):
-        alert = self.db.one(
-            """SELECT a.*,coalesce(nullif(c.label,''),c.name) AS name,c.chat_id,c.topic_id
-               FROM camera_alerts a JOIN cameras c ON c.id=a.camera_id
-               WHERE a.state='pending' AND a.next_at<=? AND coalesce(c.chat_id,?) IS NOT NULL
-               ORDER BY a.id LIMIT 1""",
-            (int(self.clock()), route.get("chat_id")),
+    def refresh_routes(self):
+        """Re-read destination/token intent and hold revoked recipients.
+
+        The private token file and the SQLite route cannot be replaced in one
+        filesystem transaction. A persisted intended digest that disagrees
+        with the token is a fail-closed state, not permission to send.
+        """
+        mismatch = False
+        try:
+            token = self.vault.read("telegram")
+            if token is not None and (not isinstance(token, str) or not token):
+                raise ValueError("invalid_token")
+            digest = hashlib.sha256(token.encode()).hexdigest() if token else None
+        except (OSError, ValueError, TypeError):
+            token, digest, mismatch = None, None, True
+        try:
+            route = self.db.get("telegram_route", {})
+            if not isinstance(route, dict):
+                raise ValueError("invalid_route")
+            topic = route.get("topic_id")
+            if topic is not None and (type(topic) is not int or not 1 <= topic <= 2_147_483_647):
+                raise ValueError("invalid_topic")
+            telegram_routes(route.get("chat_id"), topic)
+        except (OSError, ValueError, TypeError):
+            route, mismatch = {}, True
+        intent = self.db.one("SELECT value FROM config WHERE key='telegram_route_token'")
+        if intent:
+            try:
+                mismatch = mismatch or json.loads(intent["value"]) != digest
+            except (ValueError, TypeError):
+                mismatch = True
+        if mismatch:
+            digest = None
+            token = None
+            if not self._route_mismatch:
+                self.db.event("WARNING", "telegram_route_changed")
+                self.db.put("telegram_recipient_state_used", True)
+        self._route_mismatch = mismatch
+        camera_routes = tuple(
+            (row["id"], row["chat_id"], row["topic_id"])
+            for row in self.db.all("SELECT id,chat_id,topic_id FROM cameras ORDER BY id")
         )
+        signature = (digest, route.get("chat_id"), route.get("topic_id"), camera_routes)
+        if signature != self._route_signature:
+            self.db.reconcile_routes(route, digest)
+            self._route_signature = signature
+        return token, route, digest
+
+    async def send_alert(self, token, route, base, digest):
+        alert = self.db.next_alert(int(self.clock()), route, digest)
         if not alert:
             return False
-        chat = alert["chat_id"] or route["chat_id"]
-        topic = alert["topic_id"] if alert["chat_id"] else route.get("topic_id")
         messages = {
             "camera_online_alert": "Камера снова доступна / Camera reachable again",
             "camera_offline_alert": "Камера недоступна / Camera unavailable",
             "camera_sd_alert": "Неисправность microSD / microSD fault",
         }
-        with self.db.transaction():
-            self.db.conn.execute("UPDATE camera_alerts SET state='sending' WHERE id=?", (alert["id"],))
+        aid, rid = alert["id"], alert["recipient_id"]
+        self.db.alert_result(aid, rid, "sending", attempts=alert["attempts"])
         try:
-            await self.telegram.test(
-                token, chat, topic, f"{alert['name']} · {messages[alert['code']]}", base=base
+            message_id = await self.telegram.test(
+                token,
+                alert["chat_id"],
+                alert["topic_id"],
+                f"{alert['name']} · {messages[alert['code']]}",
+                base=base,
             )
         except BridgeError as exc:
-            state = "uncertain" if exc.uncertain else "failed" if exc.permanent else "pending"
-            attempts = alert["attempts"] + 1
-            due = int(self.clock() + backoff(attempts, self.db.settings(), exc.retry_after)) + 1
+            state, attempts, due = self.retry_state(alert, exc, self.db.settings())
+            if exc.uncertain:
+                state, due = "uncertain", 0
+            elif state == "oversize":
+                state = "failed"
             if exc.code == "telegram_rate_limit":
-                self.telegram_after = max(self.telegram_after, due)
+                self.telegram_after = max(
+                    self.telegram_after, due or self.clock() + max(5, exc.retry_after)
+                )
                 self.db.put("telegram_after", self.telegram_after)
+            self.db.alert_result(aid, rid, state, attempts=attempts, next_at=due, error=exc.code)
             self.db.event("WARNING", exc.code, alert["camera_id"])
         else:
-            state, attempts, due = "sent", alert["attempts"], 0
+            self.db.alert_result(aid, rid, "sent", message_id=message_id)
             self.db.event("INFO", "camera_alert_sent", alert["camera_id"])
-        with self.db.transaction():
-            self.db.conn.execute(
-                "UPDATE camera_alerts SET state=?,attempts=?,next_at=? WHERE id=?",
-                (state, attempts, due, alert["id"]),
-            )
         return True
 
     async def work_once(self):
-        token = self.vault.read("telegram")
-        config = self.api_config()
-        if (
-            not token
-            or config["paused"]
-            or self.clock() < self.telegram_after
-            or self.telegram_lock.locked()
-        ):
+        if self.telegram_lock.locked():
             return False
-        route = self.db.get("telegram_route", {})
-        base = self.telegram_base(config)
+        # All configuration mutations use this lock as well as sends. Capture
+        # live token/route/API settings here, never before waiting for a lock.
         async with self.telegram_lock:
-            if await self.send_alert(token, route, base):
+            token, route, digest = self.refresh_routes()
+            config = self.api_config()
+            if not token or config["paused"] or self.clock() < self.telegram_after:
+                return False
+            base = self.telegram_base(config)
+            if await self.send_alert(token, route, base, digest):
                 return True
-        job = self.db.next_job(int(self.clock()), route.get("chat_id"), self.cloud.usable)
-        if not job:
-            return False
-        settings = self.db.settings().model_copy(update={"telegram_bytes": config["max_bytes"]})
-        parts = self.db.parts(job["id"])
-        if not parts:
+            job = self.db.next_job(int(self.clock()), route.get("chat_id"), self.cloud.usable)
+            if not job:
+                return False
+            if not self.db.ensure_job_recipients(job, route, digest):
+                return False
+            settings = self.db.settings().model_copy(update={"telegram_bytes": config["max_bytes"]})
+            parts = self.db.parts(job["id"])
+            if parts:
+                part = self.db.next_recipient_part(job["id"], int(self.clock()))
+                if not part:
+                    return True  # snapshot/reconciliation changed the queue; pick another job
+                await self.deliver_part(job, part, parts, settings, token, route, base)
+                return True
+            if not any(not r["held"] for r in self.db.job_recipients(job["id"])):
+                return True
             self.db.update_job(job["id"], "preparing")
-            try:
-                sizes = await self.media.prepare(job, self.cloud, settings)
-                self.db.prepared(job["id"], sizes)
-            except (BridgeError, OSError) as exc:
-                problem = exc if isinstance(exc, BridgeError) else BridgeError("disk_limit")
-                state, attempts, delay = self.retry_state(job, problem, settings)
-                self.db.update_job(
-                    job["id"],
-                    state,
-                    error=problem.code,
-                    attempts=attempts,
-                    next_at=delay,
-                    size=problem.size,
-                )
-                self.db.event("WARNING", problem.code, job["camera_id"], job["id"])
-            return True
-
-        part = next(p for p in parts if p["state"] != "sent")
-        if job["chat_id"]:
-            chat, topic = job["chat_id"], job["topic_id"]
-        elif job["override_chat"]:
-            chat, topic = job["override_chat"], job["override_topic"]
-        else:
-            chat, topic = route["chat_id"], route.get("topic_id")
-        path = self.media.ready(job["id"]) / f"part-{part['number']:03d}.mp4"
-        if not path.is_file() or path.stat().st_size != part["bytes"]:
-            self.db.update_job(job["id"], "failed", error="media_missing")
-            self.db.event("ERROR", "media_missing", job["camera_id"], job["id"])
-            return True
-        if part["bytes"] > settings.telegram_bytes:
-            self.db.update_job(job["id"], "oversize", error="telegram_oversize")
-            return True
-        start, end = job["start"], job["end"]
-        alarm = self.db.alarms_in(job["camera_id"], start, end, limit=2).event(start, end)
-        caption = video_caption(
-            job, alarm, route.get("caption_language", "ru"), part["number"], len(parts)
-        )
-        self.db.intent(job["id"], part["number"], chat, topic)
+        # Do not keep the Telegram configuration lock during a potentially
+        # lengthy camera download/remux. The destination set is durable already.
         try:
-            async with self.telegram_lock:
-                message_id = await self.telegram.upload(token, chat, topic, path, caption, base=base)
-        except BridgeError as exc:
-            if exc.uncertain:
-                self.db.update_job(job["id"], "uncertain", error=exc.code)
-            else:
-                state, attempts, delay = self.retry_state(job, exc, settings)
-                self.db.reject_part(job["id"], part["number"], state, attempts, delay, exc.code)
-                if exc.code in {"telegram_rate_limit", "telegram_network", "telegram_unavailable"}:
-                    self.telegram_after = max(self.telegram_after, delay or self.clock() + 15)
-                    if exc.code == "telegram_rate_limit":
-                        self.db.put("telegram_after", self.telegram_after)
-            self.db.event("WARNING", exc.code, job["camera_id"], job["id"])
-        else:
-            complete = self.db.confirm_part(job["id"], part["number"], message_id)
-            if complete:
-                self.media.clean(job["id"])
-                self.db.event("INFO", "video_sent", job["camera_id"], job["id"])
-            else:
-                self.remove_sent_part(path)
+            sizes = await self.media.prepare(job, self.cloud, settings)
+            self.db.prepared(job["id"], sizes)
+        except (BridgeError, OSError) as exc:
+            problem = exc if isinstance(exc, BridgeError) else BridgeError("disk_limit")
+            state, attempts, delay = self.retry_state(job, problem, settings)
+            self.db.update_job(
+                job["id"],
+                state,
+                error=problem.code,
+                attempts=attempts,
+                next_at=delay,
+                size=problem.size,
+            )
+            self.db.event("WARNING", problem.code, job["camera_id"], job["id"])
         return True
 
-    def retry_job(self, job_id):
-        job = self.db.one("SELECT state,error FROM jobs WHERE id=?", (job_id,))
-        if not job or not self.db.retry(job_id):
-            return False
-        if job["state"] in {"oversize", "failed"} and job["error"] in {
-            "media_missing",
-            "telegram_oversize",
-        }:
-            if not any(p["state"] == "sent" for p in self.db.parts(job_id)):
-                with self.db.transaction():
-                    self.db.conn.execute("DELETE FROM parts WHERE job_id=?", (job_id,))
+    async def deliver_part(self, job, part, parts, settings, token, route, base):
+        job_id, rid, number = job["id"], part["recipient_id"], part["number"]
+        path = self.media.ready(job_id) / f"part-{number:03d}.mp4"
+        if not path.is_file() or path.stat().st_size != part["bytes"]:
+            self.db.recipient_result(job_id, rid, number, "failed", error="media_missing")
+            self.db.event("ERROR", "media_missing", job["camera_id"], job_id)
+            return
+        if part["bytes"] > settings.telegram_bytes:
+            self.db.recipient_result(job_id, rid, number, "oversize", error="telegram_oversize")
+            return
+        start, end = job["start"], job["end"]
+        alarm = self.db.alarms_in(job["camera_id"], start, end, limit=2).event(start, end)
+        caption = video_caption(job, alarm, route.get("caption_language", "ru"), number, len(parts))
+        self.db.recipient_result(job_id, rid, number, "sending", attempts=part["attempts"])
+        try:
+            message_id = await self.telegram.upload(
+                token, part["chat_id"], part["topic_id"], path, caption, base=base
+            )
+        except BridgeError as exc:
+            if exc.uncertain:
+                self.db.recipient_result(
+                    job_id, rid, number, "uncertain", attempts=part["attempts"] + 1, error=exc.code
+                )
+            else:
+                state, attempts, delay = self.retry_state(part, exc, settings)
+                self.db.recipient_result(
+                    job_id, rid, number, state, attempts=attempts, next_at=delay, error=exc.code
+                )
+                if exc.code == "telegram_rate_limit":
+                    # Respect provider-wide rate limiting. Other failures are
+                    # local to the recipient and cannot block a healthy chat.
+                    self.telegram_after = max(
+                        self.telegram_after, delay or self.clock() + max(5, exc.retry_after)
+                    )
+                    self.db.put("telegram_after", self.telegram_after)
+            self.db.event("WARNING", exc.code, job["camera_id"], job_id)
+        else:
+            complete = self.db.recipient_result(job_id, rid, number, "sent", message_id=message_id)
+            if complete:
                 self.media.clean(job_id)
+                self.db.event("INFO", "video_sent", job["camera_id"], job_id)
+            elif (
+                self.db.one("SELECT state FROM parts WHERE job_id=? AND number=?", (job_id, number))[
+                    "state"
+                ]
+                == "sent"
+            ):
+                self.remove_sent_part(path)
+
+    def retry_job(self, job_id, recipient_id=None):
+        job = self.db.one("SELECT state,error FROM jobs WHERE id=?", (job_id,))
+        if not job:
+            return False
+        heads = self.db._heads(job_id)
+        if self.db.job_recipients(job_id):
+            rebuild = any(
+                p["error"] in {"media_missing", "telegram_oversize"}
+                and (recipient_id is None or p["recipient_id"] == recipient_id)
+                for p in heads
+            )
+            if not self.db.retry_recipients(job_id, recipient_id):
+                return False
+            if rebuild and self.db.reset_unconfirmed_parts(job_id, recipient_id):
+                self.media.clean(job_id)
+        else:
+            if recipient_id is not None or not self.db.retry(job_id):
+                return False
+            if job["state"] in {"oversize", "failed"} and job["error"] in {
+                "media_missing",
+                "telegram_oversize",
+            }:
+                if self.db.reset_unconfirmed_parts(job_id):
+                    self.media.clean(job_id)
         self.work_wake.set()
         return True

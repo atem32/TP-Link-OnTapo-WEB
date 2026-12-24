@@ -1,0 +1,14 @@
+[Unit]
+Description=Restricted Tapo Cloud Bridge release update requests
+
+[Socket]
+ListenStream=/run/tapo-bridge-update.sock
+SocketUser=root
+SocketGroup=tapo-bridge
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

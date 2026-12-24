@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.5.3
+
+- Change the administrator password in **Settings → Administrator access**. The current administrator password is always required, even when passwordless access is enabled. Password changes invalidate existing sessions.
+- Fresh and upgraded installations require an administrator password unless the owner explicitly opts out with the current password and a confirmation. This mode is intended only for a trusted private network; anyone who reaches the Bridge or its reverse proxy can view/download recordings, control cameras and change ordinary settings.
+- Passwordless browsers obtain an automatic short-lived same-site session; Host/Origin checks and CSRF protections remain active, including JSON GETs that refresh or change state. Native media playback/download retains cookie authentication.
+- Keep the retained administrator password. Re-enable protection in the same settings, optionally rotating the password, or reset it locally with the existing admin CLI (which also restores password-required mode).
+- Add a separate Bridge application updater in Settings. Explicitly confirm an official stable GitHub release or the installed rollback target. The restricted root broker verifies published archive integrity and reuses the normal installer; no arbitrary uploads, URLs, credentials or automatic Bridge update. A root administrator can pre-stage trusted offline release artifacts.
+- Use one Telegram bot with several Chat IDs in the existing field (semicolon-separated, trim/dedupe). Independent durable recipient/part receipts, route snapshots, retry isolation, and held revoked routes preserve delivery and deduplication across restarts. Single-ID settings remain compatible; incompatible downgrade to the old worker is refused without replacing the live database.
+- The existing browser session authorizes updates, including in passwordless mode. Preserve application data, credentials and explicit network settings during upgrade and rollback. OnTapo library updates remain separate.
+
 ## 0.5.2
 
 - **Installer:** new Debian installations listen on `0.0.0.0:8080` and print usable LAN URLs. Existing bind addresses, ports, credentials and data stay unchanged. Choose `--bind 127.0.0.1` for an SSH tunnel or reverse proxy. Plain HTTP is for a trusted network only.

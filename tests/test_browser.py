@@ -455,3 +455,330 @@ def test_touch_archive_ptz_video_and_navigation(browser_url, engine, profile, la
         go(page, "System log", touch=True)
         playwright.expect(page.get_by_role("heading", name="System log")).to_be_visible()
         no_horizontal_scroll(page)
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_administrator_password_and_passwordless_access(browser_url, engine):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = open_browser(runtime, engine)
+        page = browser.new_page(locale="en-US")
+        fresh = browser.new_page(locale="en-US")
+        expect = playwright.expect
+        new_password = "browser fixture replacement password"
+        final_password = "browser fixture reenabled password"
+
+        def login(tab, password):
+            tab.get_by_label("Password", exact=True).fill(password)
+            tab.get_by_role("button", name="Sign in").click()
+            expect(tab.locator("#shell")).to_be_visible()
+
+        def settings(tab):
+            tab.get_by_role("link", name="Settings", exact=True).click()
+            expect(tab.get_by_role("heading", name="Administrator access")).to_be_visible()
+
+        def password_form(tab, current, new):
+            form = tab.locator('form[data-form="admin-password"]')
+            form.locator('[name="current_password"]').fill(current)
+            form.locator('[name="new_password"]').fill(new)
+            form.locator('[name="confirmation"]').fill(new)
+            return form
+
+        def access_form(tab):
+            return tab.locator('form[data-form="admin-access"]')
+
+        def confirm_access(tab, accept):
+            tab.once("dialog", lambda dialog: dialog.accept() if accept else dialog.dismiss())
+            access_form(tab).get_by_role("button", name="Apply access setting").click()
+
+        try:
+            page.goto(browser_url)
+            login(page, ADMIN)
+            settings(page)
+            form = password_form(page, "wrong fixture administrator password", new_password)
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/admin/password")
+            ) as bad:
+                form.get_by_role("button", name="Change administrator password").click()
+            assert bad.value.status == 403
+            expect(page.locator("#shell")).to_be_visible()
+            # Allow the account-wide failure cooldown to expire.
+            page.wait_for_timeout(1200)
+            form = password_form(page, ADMIN, new_password)
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/admin/password")
+            ) as good:
+                form.get_by_role("button", name="Change administrator password").click()
+            assert good.value.ok
+            expect(page.get_by_text("Password protection is enabled.")).to_be_visible()
+
+            fresh.goto(browser_url)
+            login(fresh, new_password)
+            settings(fresh)
+            form = access_form(page)
+            form.get_by_label("Require password at sign-in").uncheck()
+            form.locator('[name="current_password"]').fill(new_password)
+            confirm_access(page, False)
+            expect(form.get_by_label("Require password at sign-in")).to_be_checked()
+
+            form.get_by_label("Require password at sign-in").uncheck()
+            form.locator('[name="current_password"]').fill(new_password)
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/admin/access")
+            ) as off:
+                confirm_access(page, True)
+            assert off.value.ok
+            expect(page.get_by_text("Password protection is disabled.")).to_be_visible()
+            expect(page.get_by_role("button", name="Log out")).to_have_count(0)
+            # A stale cookie from the old authenticated mode should recover
+            # automatically after a protected API request, without login.
+            fresh.get_by_role("link", name="Overview", exact=True).click()
+            expect(fresh.get_by_role("heading", name="Overview")).to_be_visible()
+            expect(fresh.get_by_role("button", name="Log out")).to_have_count(0)
+            settings(fresh)
+            fresh.reload()
+            expect(fresh.get_by_text("Password protection is disabled.")).to_be_visible()
+            # A fresh browser with no session should enter automatically as well.
+            unauthenticated = browser.new_page(locale="en-US")
+            unauthenticated.goto(browser_url)
+            expect(unauthenticated.get_by_role("heading", name="Overview")).to_be_visible()
+            unauthenticated.close()
+
+            form = access_form(page)
+            form.get_by_label("Require password at sign-in").check()
+            form.locator('[name="current_password"]').fill(new_password)
+            with page.expect_response(lambda response: response.url.endswith("/api/admin/access")) as on:
+                confirm_access(page, True)
+            assert on.value.ok
+            expect(page.get_by_text("Password protection is enabled.")).to_be_visible()
+            fresh.reload()
+            expect(fresh.get_by_role("button", name="Sign in")).to_be_visible()
+            login(fresh, new_password)
+            form = access_form(page)
+            form.get_by_label("Require password at sign-in").uncheck()
+            form.locator('[name="current_password"]').fill(new_password)
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/admin/access")
+            ) as off:
+                confirm_access(page, True)
+            assert off.value.ok
+            expect(page.get_by_text("Password protection is disabled.")).to_be_visible()
+
+            form = access_form(page)
+            form.get_by_label("Require password at sign-in").check()
+            form.locator('[name="current_password"]').fill(new_password)
+            form.locator('[name="new_password"]').fill(final_password)
+            form.locator('[name="confirmation"]').fill(final_password)
+            with page.expect_response(lambda response: response.url.endswith("/api/admin/access")) as on:
+                confirm_access(page, True)
+            assert on.value.ok
+            expect(page.get_by_text("Password protection is enabled.")).to_be_visible()
+            fresh.reload()
+            login(fresh, final_password)
+            expect(fresh.get_by_role("button", name="Log out")).to_be_visible()
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_bridge_update_panel_requires_version_confirmation(browser_url, engine):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = open_browser(runtime, engine)
+        page = browser.new_page(locale="en-US", service_workers="block")
+        expect = playwright.expect
+        calls = []
+        status = {
+            "state": "idle",
+            "current": "0.5.3",
+            "previous": "0.5.2",
+            "available": None,
+            "nonce": "1" * 32,
+            "error": None,
+            "source": None,
+        }
+
+        def bridge_route(route):
+            request = route.request
+            if request.url.endswith("/check"):
+                assert request.method == "POST"
+                status.update(
+                    available="0.5.4", source="github", nonce="2" * 32, notes="<b>Not HTML</b>"
+                )
+            elif request.url.endswith("/action"):
+                assert request.method == "POST"
+                calls.append(request.post_data_json)
+                status.update(state="running")
+                route.fulfill(status=202, json=status)
+                # Subsequent status reads simulate a completed process restart.
+                status.update(
+                    state="success",
+                    current="0.5.4",
+                    previous="0.5.3",
+                    available=None,
+                    nonce="3" * 32,
+                )
+                return
+            route.fulfill(json=status)
+
+        try:
+            page.route("**/api/bridge/update**", bridge_route)
+            page.goto(browser_url)
+            page.get_by_label("Password", exact=True).fill(ADMIN)
+            page.get_by_role("button", name="Sign in").click()
+            page.get_by_role("link", name="Settings", exact=True).click()
+            panel = page.locator("#bridge-update")
+            expect(panel.get_by_role("heading", name="Bridge application updates")).to_be_visible()
+            expect(panel.get_by_role("button", name="Install application update")).to_be_disabled()
+            panel.get_by_role("button", name="Check for application updates").click()
+            expect(panel.get_by_text("0.5.4", exact=True)).to_be_visible()
+            expect(panel.locator("pre")).to_have_text("<b>Not HTML</b>")
+            expect(panel.locator("pre b")).to_have_count(0)
+            # Dismissing the native confirmation cannot call the mutating endpoint.
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            panel.get_by_role("button", name="Install application update").click()
+            assert not calls
+            page.once("dialog", lambda dialog: dialog.accept())
+            panel.get_by_role("button", name="Install application update").click()
+            expect(panel.get_by_text("Operation completed successfully.")).to_be_visible(timeout=10000)
+            assert calls == [
+                {"action": "update", "version": "0.5.4", "confirmed": True, "nonce": "2" * 32}
+            ]
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            panel.get_by_role("button", name="Roll back application").click()
+            assert len(calls) == 1
+            page.once("dialog", lambda dialog: dialog.accept())
+            with page.expect_response(
+                lambda response: response.url.endswith("/api/bridge/update/action")
+            ):
+                panel.get_by_role("button", name="Roll back application").click()
+            assert calls[-1] == {
+                "action": "rollback",
+                "version": "0.5.3",
+                "confirmed": True,
+                "nonce": "3" * 32,
+            }
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_telegram_single_field_multiple_recipients(browser_url, engine):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as runtime:
+        browser = open_browser(runtime, engine)
+        page = browser.new_page(locale="en-US", service_workers="block")
+        expect = playwright.expect
+        try:
+            page.goto(browser_url)
+            page.get_by_label("Password", exact=True).fill(ADMIN)
+            page.get_by_role("button", name="Sign in").click()
+            page.get_by_role("link", name="Telegram", exact=True).click()
+            form = page.locator('form[data-form="telegram"]')
+            expect(form.get_by_label("Chat ID", exact=True)).to_be_visible()
+            form.get_by_label("Bot token").fill("123456789:browser-fixture-bot-token123")
+            form.get_by_label("Chat ID", exact=True).fill("123456789; 987654321;555555555 ; 123456789")
+            with page.expect_response(
+                lambda response: (
+                    response.url.endswith("/api/telegram") and response.request.method == "PUT"
+                )
+            ) as saved:
+                form.get_by_role("button", name="Save", exact=True).click()
+            assert saved.value.ok
+            assert saved.value.json()["chat_id"] == "123456789;987654321;555555555"
+            expect(form.get_by_label("Chat ID", exact=True)).to_have_value(
+                "123456789;987654321;555555555"
+            )
+            form.get_by_label("Topic ID", exact=True).fill("10")
+            with page.expect_response(
+                lambda response: (
+                    response.url.endswith("/api/telegram") and response.request.method == "PUT"
+                )
+            ) as rejected:
+                form.get_by_role("button", name="Save", exact=True).click()
+            assert rejected.value.status == 422
+            page.reload()
+            expect(form.get_by_label("Chat ID", exact=True)).to_have_value(
+                "123456789;987654321;555555555"
+            )
+            expect(form.get_by_label("Topic ID", exact=True)).to_have_value("")
+
+            page.get_by_role("link", name="Cameras", exact=True).click()
+            page.get_by_role("button", name="Discover cameras").click()
+            camera = page.locator('form[data-form="camera"]').first
+            expect(camera.get_by_label("Chat ID", exact=True)).to_be_visible()
+            camera.get_by_label("Chat ID", exact=True).fill("555555555;123456789")
+            with page.expect_response(
+                lambda response: "/api/cameras/" in response.url and response.request.method == "PUT"
+            ) as override:
+                camera.get_by_role("button", name="Save", exact=True).click()
+            assert override.value.ok
+            expect(camera.get_by_label("Chat ID", exact=True)).to_have_value("555555555;123456789")
+            camera.get_by_label("Chat ID", exact=True).fill("")
+            with page.expect_response(
+                lambda response: "/api/cameras/" in response.url and response.request.method == "PUT"
+            ) as cleared:
+                camera.get_by_role("button", name="Save", exact=True).click()
+            assert cleared.value.ok
+            expect(camera.get_by_label("Chat ID", exact=True)).to_have_value("")
+            # Exercise each recipient's independently displayed progress and
+            # address a single ambiguous delivery instead of resending all.
+            job = {
+                "id": 41,
+                "camera": "Driveway",
+                "state": "uncertain",
+                "start": 1798060000,
+                "sent_at": None,
+                "bytes": 200000,
+                "delivery_chat": "123456789;987654321;555555555",
+                "recipient_count": 3,
+                "delivered_recipients": 1,
+                "parts": 1,
+                "delivered_parts": 0,
+                "recipients": [
+                    {
+                        "id": 11,
+                        "chat_id": "123456789",
+                        "state": "sent",
+                        "parts": 1,
+                        "delivered_parts": 1,
+                    },
+                    {
+                        "id": 12,
+                        "chat_id": "987654321",
+                        "state": "uncertain",
+                        "parts": 1,
+                        "delivered_parts": 0,
+                    },
+                    {
+                        "id": 13,
+                        "chat_id": "555555555",
+                        "state": "held",
+                        "parts": 1,
+                        "delivered_parts": 0,
+                        "error": "telegram_route_changed",
+                    },
+                ],
+            }
+            resolutions = []
+            page.route("**/api/history", lambda route: route.fulfill(json=[job]))
+
+            def resolve(route):
+                resolutions.append(route.request.post_data_json)
+                route.fulfill(json={"ok": True})
+
+            page.route("**/api/history/41/resolve", resolve)
+            page.get_by_role("link", name="History", exact=True).click()
+            progress = page.get_by_text("Recipients delivered: 1/3")
+            expect(progress).to_be_visible()
+            progress.click()
+            expect(
+                page.locator("details.camera-reading").get_by_text("Held for review", exact=True)
+            ).to_be_visible()
+            page.once("dialog", lambda dialog: dialog.accept())
+            with page.expect_response(lambda response: response.url.endswith("/api/history/41/resolve")):
+                page.get_by_role("button", name="Mark delivered", exact=True).click()
+            assert resolutions == [{"action": "received", "recipient_id": 12}]
+
+        finally:
+            browser.close()

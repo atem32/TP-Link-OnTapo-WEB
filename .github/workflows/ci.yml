@@ -43,6 +43,7 @@ jobs:
           node --input-type=module --check < tapo_bridge/static/i18n.js
           node --input-type=module --check < tapo_bridge/static/client.js
           node --input-type=module --check < tapo_bridge/static/ontapo.js
+          node --input-type=module --check < tapo_bridge/static/bridge_update.js
           node --input-type=module --check < tapo_bridge/static/pwa.js
           node --check tapo_bridge/static/sw.js
           shellcheck -x deploy/*.sh tests/ci-systemd-*.sh
@@ -55,15 +56,15 @@ jobs:
     uses: ./.github/workflows/install-smoke.yml
 
   release:
-    # Normal version tags trigger publication. The exact one-off 0.5.2 marker
+    # Normal version tags trigger publication. The exact one-off 0.5.3 marker
     # also supports a release after a reviewed merge without a separate tag push.
     if: >-
       github.event_name == 'push' &&
       (startsWith(github.ref, 'refs/tags/v') ||
       (github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'Release v0.5.2 [release v0.5.2]')))
+      startsWith(github.event.head_commit.message, 'Release v0.5.3 [release v0.5.3]')))
     concurrency:
-      group: release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.2' }}
+      group: release-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.3' }}
       cancel-in-progress: false
     needs: [tests, secrets, install-smoke]
     runs-on: ubuntu-latest
@@ -80,12 +81,12 @@ jobs:
         run: |
           set -Eeuo pipefail
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            [[ $(git show -s --format=%B HEAD | sed -n '1p') == 'Release v0.5.2 [release v0.5.2]' ]]
+            [[ $(git show -s --format=%B HEAD | sed -n '1p') == 'Release v0.5.3 [release v0.5.3]' ]]
           fi
       - name: Build release and checksums
         env:
           TESTED_MANIFEST: ${{ needs.install-smoke.outputs.tested_manifest }}
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.2' }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.3' }}
         run: |
           python -m pip install build==1.6.1
           python deploy/build_release.py --tag "$RELEASE_TAG" --out dist
@@ -94,20 +95,20 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.2' }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.5.3' }}
         run: |
           set -Eeuo pipefail
           tested=$(git rev-parse HEAD)
           [[ "$tested" == "$GITHUB_SHA" ]]
-          if [[ "$RELEASE_TAG" == v0.5.2 ]]; then
-            # Both entry points for the independently reviewed 0.5.2 release
+          if [[ "$RELEASE_TAG" == v0.5.3 ]]; then
+            # Both entry points for the independently reviewed 0.5.3 release
             # must identify the tested tip of main.
             [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha') == "$tested" ]]
           fi
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             # Only the reviewed, tested current main commit may create this tag.
             # POST is atomic: an existing tag is never overwritten or moved.
-            [[ "$RELEASE_TAG" == v0.5.2 ]]
+            [[ "$RELEASE_TAG" == v0.5.3 ]]
             if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
                 -f ref="refs/tags/$RELEASE_TAG" -f sha="$tested" >/dev/null; then
               echo 'Tag creation failed; checking an existing tag for an exact match.'
@@ -151,7 +152,7 @@ jobs:
           else
             status=$(awk '/^HTTP\// {status=$2} END {print status}' "$work/response")
             [[ "$status" == 404 ]] || { echo 'Could not verify release status.' >&2; exit 1; }
-            if [[ "$RELEASE_TAG" == v0.5.2 ]]; then
+            if [[ "$RELEASE_TAG" == v0.5.3 ]]; then
               [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha') == "$tested" ]]
               [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '.sha') == "$tested" ]]
             fi

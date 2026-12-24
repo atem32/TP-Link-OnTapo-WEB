@@ -137,7 +137,7 @@ async def test_profile_control_permissions_and_cache(tmp_path):
             (
                 await client.post("/api/login", json={"password": PASSWORD}, headers=HEADERS)
             ).raise_for_status()
-            profile = (await client.get("/api/cameras/1/profile")).json()
+            profile = (await client.get("/api/cameras/1/profile", headers=HEADERS)).json()
             assert profile["hardware"] == "2.0" and profile["build"] == "240123"
             assert profile["info_at"] and profile["ontapo"] == "0.1.0"
             assert profile["features"]["person"]["state"] == "unsupported"
@@ -157,7 +157,7 @@ async def test_profile_control_permissions_and_cache(tmp_path):
                 method in {"pan", "reboot", "move_to_preset"} for _, method, _ in state["calls"]
             )
             calls = len(state["calls"])
-            await client.get("/api/cameras/1/profile")
+            await client.get("/api/cameras/1/profile", headers=HEADERS)
             assert len(state["calls"]) == calls
             (
                 await client.post("/api/cameras/1/ptz", json={"x": -45}, headers=HEADERS)
@@ -168,7 +168,7 @@ async def test_profile_control_permissions_and_cache(tmp_path):
                 await client.post("/api/cameras/1/preset", json={"preset": "one"}, headers=HEADERS)
             ).raise_for_status()
             assert ("owner", "move_to_preset", ("one",)) in state["calls"]
-            shared = (await client.get("/api/cameras/2/profile")).json()
+            shared = (await client.get("/api/cameras/2/profile", headers=HEADERS)).json()
             assert shared["controls"]["ptz"]["state"] == "unsupported"
             assert shared["features"]["stream"]["state"] == "restricted"
             response = await client.post("/api/cameras/2/ptz", json={"y": 45}, headers=HEADERS)
@@ -179,7 +179,7 @@ async def test_profile_control_permissions_and_cache(tmp_path):
             state["firmware"] = "2.0 Build 260603"
             await app.state.cameras.monitor(app.state.service.db.camera(1))
             assert app.state.cameras.cached(1)["surveyed"] == 0
-            changed = (await client.get("/api/cameras/1/profile")).json()
+            changed = (await client.get("/api/cameras/1/profile", headers=HEADERS)).json()
             assert changed["build"] == "260603" and changed["controls"]["ptz"]["state"] == "unverified"
 
 
@@ -200,9 +200,13 @@ async def test_archive_independent_of_history_and_manual_delivery(tmp_path):
             (
                 await client.post("/api/login", json={"password": PASSWORD}, headers=HEADERS)
             ).raise_for_status()
-            assert (await client.get(f"/api/archive/2/dates?first={day}&last={day}")).json() == [day]
+            assert (
+                await client.get(f"/api/archive/2/dates?first={day}&last={day}", headers=HEADERS)
+            ).json() == [day]
             assert not db.all("SELECT * FROM jobs")
-            listing = (await client.get(f"/api/archive/2/clips?day={day}&kind=events")).json()
+            listing = (
+                await client.get(f"/api/archive/2/clips?day={day}&kind=events", headers=HEADERS)
+            ).json()
             assert listing["offset"] == 10_800
             assert listing["next_midnight"] - listing["midnight"] == 86400
             (clip,) = listing["clips"]

@@ -376,7 +376,7 @@ async def test_archive_api_rejects_relogin_during_alarm_lookup(tmp_path, monkeyp
                 await client.post("/api/login", headers=HEADERS, json={"password": PASSWORD})
             ).raise_for_status()
             day_value = datetime.now(UTC).date().isoformat()
-            response = await client.get(f"/api/archive/1/clips?day={day_value}")
+            response = await client.get(f"/api/archive/1/clips?day={day_value}", headers=HEADERS)
             assert response.status_code == 400 and response.json()["detail"] == "account_changed"
             response = await client.post(
                 "/api/archive/1/send",

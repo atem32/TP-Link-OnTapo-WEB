@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -8,6 +9,45 @@ TELEGRAM_MAX_BYTES = 50_000_000
 MIB = 1024 * 1024
 ChatID = Annotated[str, Field(pattern=r"^(?:-?[1-9][0-9]{0,18}|@[A-Za-z0-9_]{5,32})$")]
 TopicID = Annotated[int, Field(gt=0, le=2_147_483_647)]
+MAX_CHAT_IDS = 10
+CHAT_PATTERN = re.compile(r"(?:-?[1-9][0-9]{0,18}|@[A-Za-z0-9_]{5,32})", re.ASCII)
+
+
+def split_chat_ids(value: str | None) -> tuple[str, ...]:
+    """Parse the single route field, preserving the original single-ID form."""
+    if value is None:
+        return ()
+    if not isinstance(value, str) or len(value) > 1024:
+        raise ValueError("telegram_invalid_chat_ids")
+    if not value.strip():
+        return ()
+    result = []
+    seen = set()
+    for item in re.split(r"[;,]", value):
+        chat = item.strip()
+        if not CHAT_PATTERN.fullmatch(chat):
+            raise ValueError("telegram_invalid_chat_ids")
+        key = chat.lower() if chat.startswith("@") else chat
+        if key not in seen:
+            seen.add(key)
+            result.append(chat)
+        if len(result) > MAX_CHAT_IDS:
+            raise ValueError("telegram_too_many_chats")
+    return tuple(result)
+
+
+def normalize_chat_ids(value: str | None) -> str | None:
+    return ";".join(split_chat_ids(value)) or None
+
+
+def routes(chat_id: str | None, topic_id: int | None = None) -> tuple[tuple[str, int | None], ...]:
+    chats = split_chat_ids(chat_id)
+    if topic_id is not None and len(chats) != 1:
+        raise ValueError("topic_requires_single_chat")
+    return tuple((chat, topic_id) for chat in chats)
+
+
+telegram_routes = routes
 
 
 class Input(BaseModel):
@@ -28,14 +68,19 @@ class Settings(Input):
 
 
 class Route(Input):
-    chat_id: ChatID | None = None
+    chat_id: str | None = None
     topic_id: TopicID | None = None
+
+    @field_validator("chat_id", mode="before")
+    @classmethod
+    def normalize_route(cls, value):
+        return normalize_chat_ids(value)
 
     @field_validator("topic_id")
     @classmethod
     def topic_needs_chat(cls, value, info):
-        if value is not None and not info.data.get("chat_id"):
-            raise ValueError("topic_requires_chat")
+        if value is not None and len(split_chat_ids(info.data.get("chat_id"))) != 1:
+            raise ValueError("topic_requires_single_chat")
         return value
 
 
@@ -70,8 +115,6 @@ class TelegramConfig(Route):
     @field_validator("token")
     @classmethod
     def check_token(cls, value):
-        import re
-
         if value is not None and not re.fullmatch(
             r"[0-9]{5,20}:[A-Za-z0-9_-]{20,128}", value.get_secret_value()
         ):

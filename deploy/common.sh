@@ -11,18 +11,57 @@ service_user=tapo-bridge
 environment_file=/etc/tapo-bridge/bridge.env
 unit_dir=/etc/systemd/system
 unit_file=$unit_dir/$unit
+deploy_lock=/run/tapo-bridge-deploy/lock
+bridge_update_state=/var/lib/tapo-bridge-updates
+bridge_update_socket=/run/tapo-bridge-update.sock
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PIP_NO_CACHE_DIR=1
 umask 077
+
+valid_version() {
+    [[ $1 =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+
+validate_version_guards() {
+    if [[ -v TAPO_EXPECT_CURRENT || -v TAPO_EXPECT_TARGET || ${TAPO_DEPLOY_INHERITED_LOCK:-0} == 1 ]]; then
+        valid_version "${TAPO_EXPECT_CURRENT:-}" && valid_version "${TAPO_EXPECT_TARGET:-}" || return 1
+    fi
+}
+
+check_expected_current() {
+    validate_version_guards && [[ ! -v TAPO_EXPECT_CURRENT || $1 == "$TAPO_EXPECT_CURRENT" ]]
+}
+
+check_expected_target() {
+    validate_version_guards && [[ ! -v TAPO_EXPECT_TARGET || $1 == "$TAPO_EXPECT_TARGET" ]]
+}
+
+verify_inherited_lock() {
+    # The same open file description is carried through the root helper,
+    # installer and updater. Never unlock while that transaction is active.
+    [[ -f $deploy_lock && ! -L $deploy_lock && /proc/$$/fd/9 -ef $deploy_lock ]] || return 1
+    flock -n 9
+}
 
 require_root() {
     if [[ $EUID -ne 0 ]]; then
         echo 'Run as root.' >&2
         exit 1
     fi
-    install -d -m 0700 -o root -g root /run/tapo-bridge-deploy || return 1
-    exec 9>>/run/tapo-bridge-deploy/lock || return 1
-    flock -n 9 || { echo 'Another Tapo Bridge installation or update is running.' >&2; exit 1; }
+    validate_version_guards || { echo 'Invalid deployment version constraints.' >&2; return 1; }
+    [[ ${TAPO_DEPLOY_INHERITED_LOCK:-0} == 0 || ${TAPO_DEPLOY_INHERITED_LOCK:-0} == 1 ]] || return 1
+    local lock_dir=${deploy_lock%/*}
+    [[ ! -L $lock_dir && ! -L $deploy_lock ]] || return 1
+    install -d -m 0700 -o root -g root "$lock_dir" || return 1
+    if [[ ${TAPO_DEPLOY_INHERITED_LOCK:-0} == 1 ]]; then
+        if [[ $(stat -c '%u' "$deploy_lock") != 0 ]] || ! verify_inherited_lock; then
+            echo 'Inherited deployment lock is invalid.' >&2
+            return 1
+        fi
+    else
+        exec 9>>"$deploy_lock" || return 1
+        flock -n 9 || { echo 'Another Tapo Bridge installation or update is running.' >&2; return 1; }
+    fi
 }
 
 deployment_python() {
@@ -42,9 +81,9 @@ candidate() {
     install -d -m 0755 "$version_dir/environments" || return 1
     "$python" -m venv "$version_dir/environments/base" || return 1
     ln -s environments/base "$version_dir/venv" || return 1
-    "$version_dir/venv/bin/python" -m pip install --no-input -r "$source/requirements-runtime.txt" || return 1
-    "$version_dir/venv/bin/python" -m pip install --no-input --no-deps "$source" || return 1
-    "$version_dir/venv/bin/python" -m pip check || return 1
+    "$version_dir/venv/bin/python" -m pip install --no-input -r "$source/requirements-runtime.txt" 9>&- || return 1
+    "$version_dir/venv/bin/python" -m pip install --no-input --no-deps "$source" 9>&- || return 1
+    "$version_dir/venv/bin/python" -m pip check 9>&- || return 1
     local bundled
     bundled=$("$version_dir/venv/bin/python" -I -c 'from importlib.metadata import version; print(version("ontapo"))') || return 1
     chmod -R u+rwX,go+rX,go-w "$version_dir/environments/base" || return 1
@@ -56,6 +95,8 @@ candidate() {
     install -m 0644 "$source/deploy/tapo-bridge.service" "$version_dir/deploy/tapo-bridge.service" || return 1
     install -m 0644 "$source/deploy/ontapo_update.py" "$source/tapo_bridge/ontapo_index.py" "$version_dir/deploy/" || return 1
     install -m 0644 "$source"/deploy/tapo-ontapo-*.service "$source/deploy/tapo-ontapo-update.socket" "$version_dir/deploy/" || return 1
+    install -m 0644 "$source/deploy/bridge_update.py" "$source/deploy/tapo-bridge-update.socket" \
+        "$source/deploy/tapo-bridge-update@.service" "$version_dir/deploy/" || return 1
     preserve_ontapo "$version_dir"
 }
 
@@ -103,6 +144,96 @@ apply_ontapo_units() {
     systemctl daemon-reload || return 1
     systemctl enable --now tapo-ontapo-update.socket || return 1
     ontapo_units_match "$target"
+}
+
+bridge_release_kind() {
+    local target=$1 filename count=0 version
+    for filename in bridge_update.py tapo-bridge-update.socket tapo-bridge-update@.service; do
+        if [[ -f $target/deploy/$filename && ! -L $target/deploy/$filename ]]; then
+            count=$((count + 1))
+        elif [[ -e $target/deploy/$filename || -L $target/deploy/$filename ]]; then
+            return 1
+        fi
+    done
+    version=$(release_version "$target") || return 1
+    valid_version "$version" || return 1
+    if (( count == 3 )) && dpkg --compare-versions "$version" ge 0.5.3; then
+        printf '%s\n' broker
+    elif (( count == 0 )) && dpkg --compare-versions "$version" lt 0.5.3; then
+        printf '%s\n' legacy
+    else
+        # Never treat a partial modern release as a deliberate legacy rollback.
+        return 1
+    fi
+}
+
+prepare_bridge_updates() {
+    [[ ! -L $bridge_update_state && ! -L $bridge_update_state/staged ]] || return 1
+    install -d -m 0755 -o root -g root "$bridge_update_state" || return 1
+    install -d -m 0700 -o root -g root "$bridge_update_state/staged" || return 1
+    [[ $(stat -c '%u:%g:%a' "$bridge_update_state") == 0:0:755 &&
+        $(stat -c '%u:%g:%a' "$bridge_update_state/staged") == 0:0:700 ]]
+}
+
+bridge_socket_absent() {
+    [[ ! -e $bridge_update_socket && ! -L $bridge_update_socket &&
+        ! -e $unit_dir/tapo-bridge-update.socket && ! -L $unit_dir/tapo-bridge-update.socket &&
+        ! -e $unit_dir/tapo-bridge-update@.service && ! -L $unit_dir/tapo-bridge-update@.service &&
+        ! -e $unit_dir/sockets.target.wants/tapo-bridge-update.socket &&
+        ! -L $unit_dir/sockets.target.wants/tapo-bridge-update.socket ]]
+}
+
+bridge_socket_present() {
+    [[ -S $bridge_update_socket ]] && systemctl is-active --quiet tapo-bridge-update.socket
+}
+
+bridge_units_match() {
+    local target=$1 kind name
+    kind=$(bridge_release_kind "$target") || return 1
+    if [[ $kind == legacy ]]; then
+        bridge_socket_absent || return 1
+        return 0
+    fi
+    for name in tapo-bridge-update.socket tapo-bridge-update@.service; do
+        [[ -f $unit_dir/$name && ! -L $unit_dir/$name ]] &&
+            cmp -s "$target/deploy/$name" "$unit_dir/$name" || return 1
+    done
+    bridge_socket_present
+}
+
+remove_bridge_units() {
+    # Stop only the listener, never the active @instance. The root helper
+    # handling a rollback to 0.5.2 must live long enough to finish the job.
+    if ! bridge_socket_absent; then
+        systemctl disable --now tapo-bridge-update.socket || return 1
+        [[ ! -e $bridge_update_socket && ! -L $bridge_update_socket ]] || return 1
+        rm -f -- "$unit_dir/tapo-bridge-update.socket" "$unit_dir/tapo-bridge-update@.service" || return 1
+        systemctl daemon-reload || return 1
+    fi
+    bridge_socket_absent
+}
+
+apply_bridge_units() {
+    local target=$1 kind
+    kind=$(bridge_release_kind "$target") || return 1
+    if [[ $kind == legacy ]]; then
+        remove_bridge_units || return 1
+        return 0
+    fi
+    prepare_bridge_updates || return 1
+    install -m 0644 "$target/deploy/tapo-bridge-update.socket" "$target/deploy/tapo-bridge-update@.service" "$unit_dir/" || return 1
+    systemctl daemon-reload || return 1
+    systemctl enable --now tapo-bridge-update.socket || return 1
+    bridge_units_match "$target"
+}
+
+prepare_bridge_switch() {
+    local kind
+    kind=$(bridge_release_kind "$1") || return 1
+    # A legacy release contains no compatible broker; remove its listener
+    # before changing /opt/.../current to the old executable tree.
+    if [[ $kind == legacy ]]; then remove_bridge_units || return 1; fi
+    return 0
 }
 
 as_service() {
@@ -167,7 +298,7 @@ apply_unit() {
 }
 
 release_matches() {
-    link_matches "$1" current && unit_matches "$2" && loaded_unit_matches && ontapo_units_match "$1"
+    link_matches "$1" current && unit_matches "$2" && loaded_unit_matches && ontapo_units_match "$1" && bridge_units_match "$1"
 }
 
 stop_service() {

@@ -4,6 +4,18 @@ Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Ta
 
 [Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/TP-Link-Ontapo-WEB/releases)
 
+## Screenshots
+
+The English web interface, captured from the running application with simulated camera data.
+
+**microSD archive** — select recordings by date and export them as MP4 or ZIP.
+
+![SD archive showing the recording calendar and two selected sample recordings](docs/ui/sd-archive.png)
+
+**Administrator settings** — manage password protection and change the administrator password.
+
+![Administrator settings showing password protection enabled and the password change form](docs/ui/settings.png)
+
 ## Requirements
 
 - Debian 12 or 13 with systemd, on amd64 or arm64, including a Debian container on Proxmox LXC. The installer provisions Python 3.13, FFmpeg and the required Python packages.
@@ -20,14 +32,14 @@ A fresh installation listens on **all IPv4 interfaces** (`0.0.0.0:8080`). Open *
 For a **private repository**, download the numbered release on a workstation already authenticated to GitHub. Do not put a GitHub access token on the camera host. In a new empty directory:
 
 ```sh
-gh release download v0.5.2 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.2.tar.gz
+gh release download v0.5.3 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.3.tar.gz
 sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
 Transfer those four files over your trusted SSH path. From their directory on the container, as root:
 
 ```sh
-archive=tapo-cloud-bridge-v0.5.2.tar.gz
+archive=tapo-cloud-bridge-v0.5.3.tar.gz
 sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
 ```
 
@@ -61,14 +73,41 @@ ssh -N -L 8080:127.0.0.1:8080 user@debian-host
 
 1. Sign in with the generated password. Open **TP-Link account** and sign in. If prompted for MFA, request and enter the email code. The bridge keeps the cloud session in protected local storage.
 2. Open **Cameras**, discover devices and enable automatic processing for the cameras you want to monitor. Approve an older date range explicitly if you want to import recordings created before enablement.
-3. In **Telegram**, enter the bot token and Chat ID. Add a Topic ID for a forum topic. Start a private chat with the bot or give it permission to send videos in the group. Save and send a test message. Per-camera routes can override the default route.
+3. In **Telegram**, enter the existing bot token and one or more Chat IDs in the **same field**, separated by semicolons (for example `123456789;987654321;555555555`). Add a Topic ID for a forum topic. Start a private chat with the bot or give it permission to send videos in the group. Save and send a test message. Per-camera routes can override the default route.
 4. Use **Live video**, **Camera controls** and **SD archive**. Select one MP4 or export several recordings to ZIP. The archive supports an entire day or a range of up to 62 days.
+
+With several recipients, spaces and duplicate IDs are removed, up to 10 distinct recipients are supported, and the same bot independently sends to each chat. Each private recipient must start the bot first. A Topic ID is only for one matching group destination; clear it when entering several Chat IDs. A nonempty per-camera destination list replaces the global list for that camera; clear the override to inherit it.
+
+For recordings and camera monitoring alerts the route is pinned before the first delivery; each recipient and recording part has its own persistent delivery result. Retries do not resend confirmed parts to other chats. A removed recipient or changed bot credential holds the existing delivery until its original route/token is restored; new recipients get subsequent unpinned work, not additional copies of already-pinned recordings. If upgrading an older partially delivered job and no original bot credential can be verified at migration time, that legacy delivery stays held rather than being sent with a guessed bot. Review the receipt and deliberately discard unresolved work if appropriate. Review uncertain delivery in History before explicitly resending; the Telegram API cannot guarantee exactly-once delivery after an ambiguous network failure. If sharing an existing public Bot API bot with another service, keep public mode and do **not** switch it to the local Bot API or log it out.
 
 The public Telegram Bot API is the default. The official self-hosted Telegram Bot API server is optional and available separately, with larger upload limits and a manual transition using Telegram's `logOut`. [Telegram Bot API setup](docs/telegram-api.md)
 
 To install the PWA, open the bridge through HTTPS or loopback in Chrome or Edge and use the browser's install command. The interface also works in a regular browser tab. The Service Worker caches the public offline screen and its stylesheet.
 
+## Administrator access
+
+Open **Settings → Administrator access** to change the administrator password or disable the requirement to enter a password when opening the web interface. Password protection is on by default for new and existing installations. Turning it off requires the **current password and an explicit confirmation**. Keep the retained password safe: changing it or re-enabling protection always requires that password, even in passwordless mode. You can optionally choose a new password when you re-enable protection. Changing the password or access mode invalidates prior sessions; the current browser receives a new session.
+
+**Passwordless mode is only for a trusted private LAN or VPN.** Every client that can reach the Bridge port or its reverse proxy can view and download recordings, control cameras, change ordinary settings, and initiate standard Bridge updates or rollbacks. This is not an IP access control or an Internet-safe mode. Do not expose it directly or through a publicly reachable reverse proxy. Host and origin checks prevent some cross-site requests, but they do not stop a network client from using the service. In passwordless mode browsers still obtain a same-site session automatically; API clients use `GET /api/auth` and `POST /api/login` with `{}` and `X-Tapo-Request: 1` before using the protected API. Side-effecting JSON GETs also require that header.
+
+If the password or access settings need recovery, run this command **as the host's root user** (the CLI runs under the application service account):
+
+```sh
+runuser -u tapo-bridge -- /opt/tapo-bridge/current/venv/bin/tapo-bridge --state /var/lib/tapo-bridge admin
+```
+
+Enter the new password twice (14–256 characters). Add `--generate` to print a new random password in your private terminal instead. The command restores password protection, including from passwordless mode, and invalidates earlier sessions without deleting settings, recordings or queue data. Do not put a password on a command line or in public logs. Re-enable the requirement before rolling back: old Bridge 0.5.2 always requires the retained password and does not interpret the new access-mode field; re-upgrading with an unchanged open-mode record re-enters passwordless mode.
+
 ## Update, rollback and removal
+
+There are two independent updaters in Settings. **Bridge application updates** install a new stable Bridge release; **OnTapo library** updates only the camera library.
+
+- Bridge 0.5.3 is the first version with application updates in the web interface. Upgrade to it with the installer once. After that, open Settings → Bridge application updates, check for a release, review the version, and confirm the update. The service restarts; if protection is enabled, sign in again. The same panel can roll back to the installed previous release.
+- The root-owned broker accepts only the official stable releases of this repository, verifies the published SHA-256 manifest and asset digest when available, and invokes the normal verified archive installer. It cannot accept a web-uploaded archive, an arbitrary checksum, a custom URL or a shell command. No automatic application updates are scheduled. The existing session and an explicit, time-limited version confirmation authorize the operation; no second password entry is required. **When passwordless access is enabled, every reachable client can also initiate these standard application updates and rollbacks.**
+- For an offline or private repository, a host administrator may explicitly place the trusted release archive and its verified `SHA256SUMS` in a root-owned, mode-0700 directory `/var/lib/tapo-bridge-updates/staged/<version>/` (both files root-owned mode 0600). Use the exact release filename `tapo-cloud-bridge-v<version>.tar.gz`. The Check button recognizes this root-authorized offline staging; the web interface cannot upload or modify those files. Verify the archive on your authenticated workstation before staging.
+- If the previous release is from before 0.5.3, the Bridge update panel disappears after rollback; use the installer to return to a current version. Never overwrite an interrupted deployment or its recovery snapshot. Inspect `/var/lib/tapo-bridge-updates/status.json` and the systemd journal (`journalctl -u 'tapo-bridge-update@*' -b`) if an update fails.
+
+The 0.5.3 recipient migration is additive. Downgrade to 0.5.2 is refused if multiple-recipient routing has been activated or unresolved new delivery state cannot be represented safely by the old worker. This deliberately prevents duplicate or misrouted recordings; no old database snapshot is substituted for live data. Single-recipient installations with no incompatible delivery state retain the ordinary rollback path.
 
 Rerun the same installer to update an existing 0.5.0 or later installation. An already current installation is reused and its health is verified. Upgrades keep the database, secrets and selected compatible OnTapo version. Use **Settings → OnTapo library** to manage that dependency independently. [OnTapo management](docs/ontapo-updates.md)
 

@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify and update Tapo Cloud Bridge from an official release
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /opt/tapo-bridge/current/deploy/bridge_update.py socket
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=1800
+TimeoutStopSec=30
+KillMode=control-group
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitCORE=0
+UMask=0077
