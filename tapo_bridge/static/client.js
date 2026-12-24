@@ -14,6 +14,7 @@ function loadHls() {
 }
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const selectionLimit = 200;
 const readable = ["privacy", "night", "motion", "person", "line", "intrusion", "tamper", "lamp",
   "lamp_config", "alarm", "push", "last_alarm", "patrol_status", "patrol", "patrol_action", "tracking", "stream", "loop"];
 
@@ -26,6 +27,10 @@ export function cameraClient(ui) {
   let archiveDay = "";
   let kind = "all";
   let archive = null;
+  let archiveRequest = 0;
+  let selectionCamera = 0;
+  const checkedClips = new Map();
+  let exportJob = null;
   let motionStep = 45;
   let selectedAsset = null;
   let activeSelection = 0;
@@ -272,9 +277,10 @@ export function cameraClient(ui) {
     const presetEnabled = presetRows.length && !["restricted","unsupported"].includes(recall.state);
     const reason = label(ptz.reason || "camera_check_ptz");
     const pad = [["moveUp", "0,1", "↑"], ["moveLeft", "-1,0", "←"], ["moveDown", "0,-1", "↓"], ["moveRight", "1,0", "→"]]
-      .map(([name, direction, icon]) => `<button class="btn" type="button" aria-label="${label(name)}" title="${enabled ? label(name) : reason}"
+      .map(([name, direction, icon]) => `<button class="btn ${name}" type="button" aria-label="${label(name)}" title="${enabled ? label(name) : reason}"
+        data-verified="${ptz.state === "working"}"
         data-action="ui-ptz" ${attr(id)} data-direction="${direction}" ${enabled ? "" : "disabled"}>${icon}</button>`).join("");
-    const controls = section("ptz", `${controlState("movement", ptz)}<div class="inline">${pad}</div>
+    const controls = section("ptz", `${controlState("movement", ptz)}<div class="ptz-pad" role="group" aria-label="${label("movement")}">${pad}</div>
       <label class="field step">${label("step")}<input id="camera-step" type="number" min="1" max="150" value="${motionStep}"></label>
       ${controlState("presets", recall)}
       ${presetRows.length ? `<div class="inline"><select id="camera-preset" aria-label="${label("presets")}">
@@ -307,7 +313,8 @@ export function cameraClient(ui) {
     const buttons = Array.from({length: Number(range.last.slice(-2))}, (_, index) => {
       const day = `${month}-${String(index + 1).padStart(2, "0")}`;
       return `<button class="btn ${day === archiveDay ? "primary" : ""}" type="button"
-        data-action="ui-day" data-day="${day}" ${days.includes(day) ? "" : "disabled"} aria-label="${day}">${index + 1}</button>`;
+        data-action="ui-day" data-day="${day}" ${days.includes(day) ? "" : "disabled"}
+        aria-pressed="${day === archiveDay}" aria-label="${day}">${index + 1}</button>`;
     }).join("");
     return `<div class="calendar">${weekdays}${"<span></span>".repeat(shift)}${buttons}</div>`;
   }
@@ -316,43 +323,186 @@ export function cameraClient(ui) {
     return new Date((at + offset) * 1000).toISOString().slice(11, 19);
   }
 
+  const clipKey = (clip) => `${clip.start}/${clip.end}`;
+  const selection = (clip) => ({day: archiveDay, start: clip.start, end: clip.end});
+  const exportActive = () => exportJob?.status === "preparing";
+
+  function exportPanel(day, first) {
+    return section("archiveDownload", `<div class="stack">
+      <div class="actions">
+        ${button("downloadChecked", "ui-export-selected", "primary")}
+        ${button("downloadDay", "ui-export-day", "", day ? "" : "disabled")}
+        ${button("clearSelection", "ui-export-clear")}
+        <span class="hint" id="archive-selected" role="status"></span>
+      </div>
+      <details>
+        <summary>${label("downloadPeriod")}</summary>
+        <form data-form="ui-export-period">
+          <div class="fields">
+            ${field("first", day || first, {label: "archiveFrom", type: "date", required: true})}
+            ${field("last", day || first, {label: "archiveTo", type: "date", required: true})}
+          </div>
+          <p class="hint">${label("archivePeriodHint")}</p>
+          <div>${button("prepareDownload", null, "primary")}</div>
+        </form>
+      </details>
+      <div class="export-status stack" id="export-status" hidden>
+        <strong id="export-camera"></strong>
+        <p id="export-state" role="status"></p>
+        <progress class="progress" id="export-progress" aria-label="${label("archiveDownload")}"></progress>
+        <p class="hint" id="export-size"></p>
+        <div class="actions">
+          <a class="btn primary" id="export-file" download hidden>${label("download")}</a>
+          ${button("cancelDownload", "ui-export-cancel", "danger", "hidden")}
+          ${button("removeDownload", "ui-export-remove", "", "hidden")}
+        </div>
+      </div>
+    </div>`);
+  }
+
+  function selectionUI() {
+    const count = document.querySelector("#archive-selected");
+    if (!count) return;
+    count.textContent = `${t("archiveSelected")} ${checkedClips.size}`;
+    document.querySelector('[data-action="ui-export-selected"]').disabled = !checkedClips.size || exportActive();
+    document.querySelector('[data-action="ui-export-clear"]').disabled = !checkedClips.size;
+    document.querySelector('[data-action="ui-export-day"]').disabled = !archiveDay || exportActive();
+    document.querySelector('[data-form="ui-export-period"] button').disabled = exportActive();
+  }
+
+  function exportUI() {
+    selectionUI();
+    const root = document.querySelector("#export-status");
+    if (!root) return;
+    const job = exportJob;
+    root.hidden = !job;
+    if (!job) return;
+    const set = (id, value) => {
+      const target = root.querySelector(id);
+      if (target.textContent !== value) target.textContent = value;
+    };
+    const {status, phase, error, done, total, skipped, size, current_bytes, filename} = job;
+    set("#export-camera", job.camera);
+    const state = t(error || (status === "ready" ? "exportReady" : `export_${phase}`));
+    set("#export-state", [state, total ? `${done} / ${total}` : "",
+      skipped ? `${t("exportSkipped")} ${skipped}` : ""].filter(Boolean).join(" · "));
+    const bar = root.querySelector("#export-progress");
+    bar.hidden = status !== "preparing";
+    if (total) { bar.max = total; bar.value = done; }
+    else bar.removeAttribute("value");
+    set("#export-size", [size ? `${t("size")} ${bytes(size)}` : "",
+      current_bytes ? `${t("exportClipSize")} ${bytes(current_bytes)}` : ""].filter(Boolean).join(" · "));
+    const link = root.querySelector("#export-file");
+    link.hidden = status !== "ready";
+    if (status === "ready") {
+      link.href = `/api/viewing/assets/${job.id}/file?download=true`;
+      link.download = filename;
+      link.textContent = t(filename.endsWith(".zip") ? "downloadZIP" : "downloadMP4");
+    } else link.removeAttribute("href");
+    root.querySelector('[data-action="ui-export-cancel"]').hidden = !exportActive() || !job.id;
+    root.querySelector('[data-action="ui-export-remove"]').hidden = exportActive();
+  }
+
+  async function startExport(body) {
+    if (exportActive()) return;
+    const previous = exportJob;
+    const id = cameraChoice;
+    const camera = document.querySelector("#client-camera").selectedOptions[0].textContent.trim();
+    const job = {camera, status: "preparing", phase: "listing"};
+    exportJob = job;
+    exportUI();
+    document.querySelector("#export-status")?.scrollIntoView({block: "nearest"});
+    try {
+      if (previous?.id && !previous.saving) await api(`viewing/assets/${previous.id}`, "DELETE");
+      if (exportJob !== job) return;
+      Object.assign(job, await api(`archive/${id}/export`, "POST", body));
+      if (exportJob !== job) {
+        discardExport(job);
+        return;
+      }
+      while (exportJob === job && exportActive()) {
+        try {
+          Object.assign(job, await api(`viewing/assets/${job.id}`));
+        } catch (error) {
+          if (error.message !== "network") throw error;
+          job.error = "network";
+        }
+        exportUI();
+        if (exportJob === job && exportActive()) await wait(job.error ? 3000 : 1000);
+      }
+    } catch (error) {
+      Object.assign(job, {status: "failed", error: error.message});
+      exportUI();
+    }
+  }
+
+  function discardExport(job) {
+    if (!job?.id) return;
+    return fetch(`/api/viewing/assets/${job.id}`, {
+      method: "DELETE", headers: {"X-Tapo-Request": "1"}, keepalive: true,
+    }).catch(() => {});
+  }
+
+  function resetExport() {
+    discardExport(exportJob);
+    exportJob = null;
+    checkedClips.clear();
+  }
+
   async function archivePage() {
+    const ticket = ++archiveRequest;
     const rows = await cameras();
+    if (ticket !== archiveRequest) return "";
     cameraChoice = available(rows);
     const head = heading("archive");
     if (!cameraChoice) return head + section("cameras", `<p class="empty">${label("emptyCameras")}</p>`);
     const id = cameraChoice;
+    if (selectionCamera !== id) { checkedClips.clear(); selectionCamera = id; }
     const range = monthRange();
-    const picker = `<div class="fields">${selector(rows, id)}
-      <label class="field">${label("month")}<input type="month" id="archive-month" value="${html(month)}"></label></div>`;
+    const picker = `<div class="stack">${selector(rows, id)}
+      <div class="month-picker">
+        <button class="btn" type="button" data-action="ui-month" data-offset="-1" aria-label="${label("previousMonth")}">‹</button>
+        <label class="field">${label("month")}<input type="month" id="archive-month" value="${html(month)}"></label>
+        <button class="btn" type="button" data-action="ui-month" data-offset="1" aria-label="${label("nextMonth")}">›</button>
+      </div></div>`;
     let days;
     try {
       days = await api(`archive/${id}/dates?first=${range.first}&last=${range.last}`);
     } catch (error) {
-      return head + section("calendar", picker + `<p class="hint">${label(error.message)}</p>`);
+      return head + section("calendar", picker + `<p class="hint">${label(error.message)}</p>`)
+        + exportPanel("", range.first);
     }
+    if (ticket !== archiveRequest) return "";
     if (!days.includes(archiveDay)) archiveDay = days.at(-1) || "";
     const calendar = section("calendar", picker + dateGrid(days, range) +
       (days.length ? "" : `<p class="empty">${label("emptyArchive")}</p>`));
-    if (!archiveDay) return head + calendar;
+    const tools = exportPanel(archiveDay, range.first);
+    if (!archiveDay) return head + `<div class="archive-layout">${calendar}<div class="stack">${tools}</div></div>`;
     const options = `<select id="archive-kind" aria-label="${label("recordingType")}">
       ${["all", "continuous", "events"].map((item) => `<option value="${item}" ${item === kind ? "selected" : ""}>${label(item)}</option>`).join("")}</select>`;
     try {
-      archive = await api(`archive/${id}/clips?day=${archiveDay}&kind=${kind}`);
+      const data = await api(`archive/${id}/clips?day=${archiveDay}&kind=${kind}`);
+      if (ticket !== archiveRequest) return "";
+      archive = data;
     } catch (error) {
-      return head + calendar + section("recording", `<p class="hint">${label(error.message)}</p>`);
+      return head + calendar + tools + section("recording", `<p class="hint">${label(error.message)}</p>`);
     }
-    const row = (clip, index) => `<li id="archive-clip-${index}" class="line">
-      <span><strong>${wall(clip.start, archive.offset)}–${wall(clip.end, archive.offset)}</strong>
-        <span class="small">${label(clip.video_type === 1 ? "continuous" : clip.video_type === 2 ? "events" : "unknown")}</span></span>
+    const row = (clip, index) => `<li id="archive-clip-${index}" class="line" tabindex="-1">
+      <label class="clip-select">
+        <input type="checkbox" data-clip-select="${index}" aria-label="${label("archivePick")} ${wall(clip.start, archive.offset)}"
+          ${checkedClips.has(clipKey(clip)) ? "checked" : ""} ${clip.settled ? "" : "disabled"}>
+        <span><strong>${wall(clip.start, archive.offset)}–${wall(clip.end, archive.offset)}</strong>
+          <span class="small">${label(clip.video_type === 1 ? "continuous" : clip.video_type === 2 ? "events" : "unknown")}</span></span></label>
       <span class="actions">${clip.settled ? button("playDownload", "ui-archive-play", "", `data-item="${index}"`) +
+        button("downloadMP4", "ui-export-clip", "", `data-item="${index}"`) +
         button("telegramSend", "ui-archive-send", "", `data-item="${index}"`) : badge("archive_clip_growing")}</span></li>`;
-    return head + `<div class="archive-layout">${calendar}
-      ${section("recording", `<div class="inline">${options}</div>
+    return head + `<div class="archive-layout">${calendar}<div class="stack">${tools}
+      ${section("recording", `<div class="inline">${options}
+        ${archive.clips.some((clip) => clip.settled) ? button("selectShown", "ui-export-all-shown") : ""}</div>
       ${archive.approximate ? `<p class="hint">${label("archiveUtc")}</p>` : ""}
       <canvas id="archive-timeline" width="600" height="48" aria-label="${label("timeline")}"></canvas>
       <div id="archive-player"></div><ul class="timeline archive-list">
-      ${archive.clips.length ? archive.clips.map(row).join("") : `<li>${label("emptyArchive")}</li>`}</ul>`)}</div>`;
+      ${archive.clips.length ? archive.clips.map(row).join("") : `<li>${label("emptyArchive")}</li>`}</ul>`)}</div></div>`;
   }
 
   function drawTimeline() {
@@ -379,7 +529,9 @@ export function cameraClient(ui) {
       const at = archive.midnight + event.offsetX / canvas.clientWidth * duration;
       let index = 0;
       archive.clips.forEach((clip, i) => { if (Math.abs(clip.start - at) < Math.abs(archive.clips[index].start - at)) index = i; });
-      document.querySelector(`#archive-clip-${index}`)?.scrollIntoView({block: "nearest"});
+      const row = document.querySelector(`#archive-clip-${index}`);
+      row?.focus({preventScroll: true});
+      row?.scrollIntoView({block: "nearest"});
     };
   }
 
@@ -433,8 +585,10 @@ export function cameraClient(ui) {
       try {
         await api(`cameras/${id}/ptz`, "POST", {x, y});
         toast("cameraCommand");
-      } finally {
+        if (element.dataset.verified !== "true") await ui.render();
+      } catch (error) {
         await ui.render();
+        throw error;
       }
     } else if (name === "ui-preset") {
       try {
@@ -446,15 +600,46 @@ export function cameraClient(ui) {
     } else if (name === "ui-day") {
       archiveDay = element.dataset.day;
       await ui.render();
+    } else if (name === "ui-month") {
+      const date = new Date(`${month}-01T00:00:00Z`);
+      date.setUTCMonth(date.getUTCMonth() + Number(element.dataset.offset));
+      const next = date.toISOString().slice(0, 7);
+      if (!/^[1-9]\d{3}-\d{2}$/.test(next)) return;
+      month = next;
+      archiveDay = "";
+      await ui.render();
+    } else if (name === "ui-export-selected") {
+      await startExport({clips: [...checkedClips.values()]});
+    } else if (name === "ui-export-day") {
+      await startExport({first: archiveDay, last: archiveDay});
+    } else if (name === "ui-export-clip") {
+      await startExport({clips: [selection(archive.clips[Number(element.dataset.item)])]});
+    } else if (name === "ui-export-cancel" || name === "ui-export-remove") {
+      const job = exportJob;
+      if (job?.id) await api(`viewing/assets/${job.id}`, "DELETE");
+      if (exportJob === job) exportJob = name === "ui-export-cancel"
+        ? {camera: job.camera, status: "cancelled", phase: "cancelled"} : null;
+      exportUI();
+    } else if (name === "ui-export-clear" || name === "ui-export-all-shown") {
+      if (name === "ui-export-clear") checkedClips.clear();
+      else {
+        const shown = archive.clips.filter((clip) => clip.settled);
+        const combined = new Set([...checkedClips.keys(), ...shown.map(clipKey)]);
+        if (combined.size > selectionLimit) throw new Error("archive_selection_limit");
+        for (const clip of shown) checkedClips.set(clipKey(clip), selection(clip));
+      }
+      for (const input of document.querySelectorAll("[data-clip-select]")) {
+        input.checked = checkedClips.has(clipKey(archive.clips[Number(input.dataset.clipSelect)]));
+      }
+      selectionUI();
     } else if (name === "ui-archive-play" || name === "ui-archive-send") {
       const clip = archive.clips[Number(element.dataset.item)];
-      const selection = {day: archiveDay, start: clip.start, end: clip.end};
       if (name === "ui-archive-play") {
         const player = document.querySelector("#archive-player");
         player.scrollIntoView({block: "nearest"});
-        await prepare(`archive/${cameraChoice}/prepare`, selection, player);
+        await prepare(`archive/${cameraChoice}/prepare`, selection(clip), player);
       } else if (confirm(t("archiveSendConfirm"))) {
-        const result = await api(`archive/${cameraChoice}/send`, "POST", selection);
+        const result = await api(`archive/${cameraChoice}/send`, "POST", selection(clip));
         toast(["failed", "oversize", "uncertain", "discarded"].includes(result.state) ? result.state : "archiveQueued");
       }
     } else {
@@ -482,6 +667,12 @@ export function cameraClient(ui) {
   }
 
   async function submit(name, fields, id) {
+    if (name === "ui-export-period") {
+      const span = (Date.parse(fields.last) - Date.parse(fields.first)) / 86400000;
+      if (!Number.isFinite(span) || span < 0 || span >= 62) throw new Error("archive_range");
+      await startExport({first: fields.first, last: fields.last});
+      return;
+    }
     if (name === "ui-telegram-api") await api("telegram/api", "PUT", transferConfig(fields));
     if (name === "ui-monitor") await api(`cameras/${id}/monitor`, "PUT", {
       connection: fields.connection === "on", storage: fields.storage === "on",
@@ -497,7 +688,13 @@ export function cameraClient(ui) {
   }
 
   function mounted(page) {
-    if (page === "archive") drawTimeline();
+    if (page === "archive") {
+      drawTimeline();
+      exportUI();
+      document.querySelector("#export-file")?.addEventListener("click", () => {
+        if (exportJob?.status === "ready") exportJob.saving = true;
+      });
+    }
     if (page === "live") for (const slot of slots.values()) {
       if (["live_audio", "live_silent"].includes(slot.status)) attach(slot).catch(() => { slot.reconnect = true; });
     }
@@ -508,11 +705,19 @@ export function cameraClient(ui) {
       cameraChoice = Number(event.target.value);
       archiveDay = "";
       if (location.hash.includes("/")) history.replaceState(null, "", `#${activePage}`);
-    } else if (event.target.id === "archive-month" && /^\d{4}-\d{2}$/.test(event.target.value)) {
+    } else if (event.target.id === "archive-month" && /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(event.target.value)) {
       month = event.target.value;
       archiveDay = "";
     } else if (event.target.id === "archive-kind") {
       kind = event.target.value;
+    } else if (event.target.matches("[data-clip-select]")) {
+      const clip = archive.clips[Number(event.target.dataset.clipSelect)];
+      const key = clipKey(clip);
+      if (!event.target.checked) checkedClips.delete(key);
+      else if (checkedClips.size < selectionLimit || checkedClips.has(key)) checkedClips.set(key, selection(clip));
+      else { event.target.checked = false; toast("archive_selection_limit", true); }
+      selectionUI();
+      return;
     } else if (event.target.matches("[data-profile]")) {
       const root = event.target.closest("[data-live-camera]");
       const id = Number(root.dataset.liveCamera);
@@ -522,6 +727,9 @@ export function cameraClient(ui) {
     ui.render();
   }
 
-  window.addEventListener("pagehide", leave);
-  return {live, control, archive: archivePage, telegramApi, action, submit, before, mounted, change, leave};
+  window.addEventListener("pagehide", () => {
+    leave();
+    if (exportActive()) discardExport(exportJob);
+  });
+  return {live, control, archive: archivePage, telegramApi, action, submit, before, mounted, change, leave, resetExport};
 }

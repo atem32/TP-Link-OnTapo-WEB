@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import Field, model_validator
 
+from .archive import EXPORT_LEASE, RANGE_DAYS, ArchiveClip, ArchiveExport, check_clip, recording_days
 from .config import Input
 from .errors import BridgeError
 from .viewing import ASSET_TTL, FILE_NAME, LIVE_LEASE
@@ -46,12 +47,6 @@ class Lease(Input):
 
 class Capture(LiveInput):
     seconds: int = Field(10, ge=5, le=30)
-
-
-class ArchiveClip(Input):
-    day: date
-    start: int = Field(ge=0, le=253402300799)
-    end: int | None = Field(None, ge=0, le=253402300799)
 
 
 def create_client_router(access):
@@ -101,19 +96,10 @@ def create_client_router(access):
     @router.get("/archive/{camera_id}/dates")
     async def dates(camera_id: int, first: date, last: date, request: Request):
         cameras, _, _ = objects(request)
-        if first > last or (last - first).days >= 62:
+        if first > last or (last - first).days >= RANGE_DAYS:
             raise HTTPException(422, "archive_range")
         camera = cameras.camera(camera_id)
-        keys = await cameras.dates(camera, first.strftime("%Y%m%d"), last.strftime("%Y%m%d"))
-        result = set()
-        for value in keys:
-            try:
-                day = datetime.strptime(value, "%Y%m%d").date()
-            except (TypeError, ValueError):
-                continue
-            if first <= day <= last:
-                result.add(day.isoformat())
-        return sorted(result)
+        return await recording_days(cameras, camera, first, last)
 
     @router.get("/archive/{camera_id}/clips")
     async def archive_day(
@@ -162,11 +148,7 @@ def create_client_router(access):
         selected = next(
             (clip for clip in reversed(clips) if int(clip.start.timestamp()) == body.start), None
         )
-        if not selected or (body.end is not None and int(selected.end.timestamp()) != body.end):
-            raise BridgeError("archive_clip_changed")
-        if selected.end.timestamp() > time.time() - service.db.settings().settle_seconds:
-            raise BridgeError("archive_clip_growing")
-        return selected
+        return check_clip(selected, body, time.time() - service.db.settings().settle_seconds)
 
     @router.post("/archive/{camera_id}/prepare", status_code=202)
     async def prepare(camera_id: int, body: ArchiveClip, request: Request):
@@ -174,6 +156,12 @@ def create_client_router(access):
         camera = cameras.camera(camera_id)
         clip = await find_clip(camera, body, cameras, service)
         item = viewing.asset(camera, "archive", clip=clip)
+        return {"id": item.id, "status": item.status}
+
+    @router.post("/archive/{camera_id}/export", status_code=202)
+    async def archive_export(camera_id: int, body: ArchiveExport, request: Request):
+        cameras, viewing, _ = objects(request)
+        item = viewing.export(cameras.camera(camera_id), body)
         return {"id": item.id, "status": item.status}
 
     @router.post("/archive/{camera_id}/send", status_code=202)
@@ -255,13 +243,18 @@ def create_client_router(access):
         item = viewing.assets.get(key)
         if not item or not viewing.valid(item):
             raise HTTPException(404, "view_expired")
-        return {"status": item.status, "error": item.error, "kind": item.key[0]}
+        result = {"status": item.status, "error": item.error, "kind": item.key[0]}
+        if item.export:
+            if item.status == "preparing":
+                item.expires = time.monotonic() + EXPORT_LEASE
+            result.update(item.export.status(item.path, item.status), filename=item.filename)
+        return result
 
     @router.delete("/viewing/assets/{key}")
     async def asset_cancel(key: Token, request: Request):
         _, viewing, _ = objects(request)
         item = viewing.assets.get(key)
-        if item and item.status != "ready":
+        if item and (item.export or item.status != "ready"):
             await viewing.remove_asset(item)
         return {"ok": True}
 
@@ -276,11 +269,12 @@ def create_client_router(access):
             raise HTTPException(404, "view_expired")
         item.expires = time.monotonic() + ASSET_TTL
         photo = item.file.endswith(".jpg")
+        zip_archive = item.file.endswith(".zip")
         return FileResponse(
             path,
-            media_type="image/jpeg" if photo else "video/mp4",
-            filename="snapshot.jpg" if photo else "recording.mp4",
-            content_disposition_type="attachment" if download else "inline",
+            media_type="application/zip" if zip_archive else "image/jpeg" if photo else "video/mp4",
+            filename=item.filename or ("snapshot.jpg" if photo else "recording.mp4"),
+            content_disposition_type="attachment" if download or item.export else "inline",
         )
 
     return router

@@ -203,6 +203,21 @@ class Media:
             self.verify_duration(actual, expected)
         return master, actual
 
+    async def from_archive(self, stage, cloud, camera, clip, settings, *, compatible=False):
+        job = {
+            **camera,
+            "start": int(clip.start.timestamp()),
+            "end": int(clip.end.timestamp()),
+            "video_type": clip.video_type,
+        }
+
+        async def produce(path, limit):
+            await cloud.download(job, path, limit)
+
+        return await self.materialize(
+            stage, produce, settings, expected=job["end"] - job["start"], compatible=compatible
+        )
+
     async def prepare(self, job, cloud, settings):
         async with self.disk_lock:
             job_id = job["id"]

@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import hashlib
 import logging
 import os
 import signal
@@ -281,6 +282,21 @@ def create_app(
     @app.get("/", include_in_schema=False)
     async def index():
         return FileResponse(STATIC / "index.html")
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    async def manifest():
+        return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+    release_hash = hashlib.sha256()
+    for path in sorted(STATIC.iterdir()):
+        if path.is_file():
+            release_hash.update(path.name.encode())
+            release_hash.update(path.read_bytes())
+    worker = (STATIC / "sw.js").read_text().replace("__BUILD__", release_hash.hexdigest()[:20])
+
+    @app.get("/sw.js", include_in_schema=False)
+    async def service_worker():
+        return Response(worker, media_type="text/javascript")
 
     @app.get("/healthz")
     async def health(request: Request, service=Depends(get_service)):

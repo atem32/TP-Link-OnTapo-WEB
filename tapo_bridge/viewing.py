@@ -8,7 +8,9 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from zipfile import ZIP_STORED, ZipFile
 
+from .archive import EXPORT_LEASE, ExportProgress, append_mp4, recording_filename
 from .cameras import capability_error
 from .config import MIB, private_dir
 from .errors import BridgeError
@@ -33,6 +35,8 @@ class Asset:
     status: str = "preparing"
     error: str | None = None
     file: str | None = None
+    filename: str | None = None
+    export: ExportProgress | None = None
 
 
 @dataclass
@@ -114,6 +118,13 @@ class Viewing:
             ):
                 item.expires = time.monotonic() + ASSET_TTL
                 return item
+        item = self.new_asset(camera, selection)
+        item.task = asyncio.create_task(
+            self.prepare_asset(item, camera, kind, clip, seconds, resolution)
+        )
+        return item
+
+    def new_asset(self, camera, selection, lease=ASSET_TTL):
         if (
             sum(item.status == "preparing" for item in self.assets.values()) >= ASSET_MAX
             or len(self.assets) >= 24
@@ -122,13 +133,84 @@ class Viewing:
         key = secrets.token_hex(16)
         stage = private_dir(self.media.path / f"asset-{key}")
         item = Asset(
-            key, camera["id"], self.cloud.generation, selection, stage, time.monotonic() + ASSET_TTL
+            key, camera["id"], self.cloud.generation, selection, stage, time.monotonic() + lease
         )
         self.assets[key] = item
-        item.task = asyncio.create_task(
-            self.prepare_asset(item, camera, kind, clip, seconds, resolution)
-        )
         return item
+
+    def export(self, camera, request):
+        if any(
+            item.export and item.camera == camera["id"] and item.status == "preparing"
+            for item in self.assets.values()
+        ):
+            raise BridgeError("archive_export_busy")
+        item = self.new_asset(camera, ("export",), EXPORT_LEASE)
+        item.export = ExportProgress()
+        item.task = asyncio.create_task(self.prepare_export(item, camera, request))
+        return item
+
+    async def prepare_export(self, item, camera, request):
+        settings = self.service.db.settings()
+        progress = item.export
+        try:
+            if not self.valid(item):
+                raise BridgeError("account_changed")
+            clips = await progress.resolve(request, self.cameras, camera, settings)
+            progress.phase = "downloading"
+            if len(clips) == 1:
+                _, clip = clips[0]
+                async with self.media.disk_lock:
+                    path, progress.size = await self.export_clip(item, camera, clip, settings)
+                item.file = path.name
+                item.filename = recording_filename(clip)
+                progress.done = 1
+            else:
+                await self.export_zip(item, camera, clips, settings)
+            progress.phase = "ready"
+            self.asset_ready(item)
+        except (BridgeError, OSError) as exc:
+            self.asset_failed(item, exc)
+        finally:
+            if item.status != "ready":
+                shutil.rmtree(item.path, ignore_errors=True)
+
+    async def export_clip(self, item, camera, clip, settings):
+        if not self.valid(item):
+            raise BridgeError("account_changed")
+        path, _ = await self.media.from_archive(item.path, self.cloud, camera, clip, settings)
+        return path, path.stat().st_size
+
+    async def export_zip(self, item, camera, clips, settings):
+        target = item.path / "archive.zip"
+        progress = item.export
+        with ZipFile(target, "x", compression=ZIP_STORED, allowZip64=True) as archive:
+            for day, clip in clips:
+                async with self.media.disk_lock:
+                    progress.phase = "downloading"
+                    path, size = await self.export_clip(item, camera, clip, settings)
+                    progress.phase = "packing"
+                    await append_mp4(
+                        archive,
+                        path,
+                        f"{day}/{recording_filename(clip)}",
+                        size,
+                        self.media.budget(settings),
+                    )
+                    path.unlink()
+                    progress.done += 1
+                    progress.size = target.stat().st_size
+        item.file = target.name
+        item.filename = f"tapo-{clips[0][0]}-{clips[-1][0]}.zip"
+        progress.size = target.stat().st_size
+
+    def asset_ready(self, item):
+        item.status = "ready"
+        item.expires = time.monotonic() + ASSET_TTL
+
+    def asset_failed(self, item, exc):
+        item.status = "failed"
+        item.error = exc.code if isinstance(exc, BridgeError) else "media_failed"
+        self.service.db.event("WARNING", item.error, item.camera)
 
     async def prepare_asset(self, item, camera, kind, clip, seconds, resolution):
         settings = self.service.db.settings()
@@ -149,42 +231,25 @@ class Viewing:
                         snapshot=True,
                     )
                     item.file = "snapshot.jpg"
-                else:
-                    if kind == "archive":
-                        job = {
-                            **camera,
-                            "start": int(clip.start.timestamp()),
-                            "end": int(clip.end.timestamp()),
-                            "video_type": clip.video_type,
-                        }
-
-                        async def produce(path, limit):
-                            await self.cloud.download(job, path, limit)
-
-                        expected = job["end"] - job["start"]
-                    else:
-
-                        async def produce(path, limit):
-                            await self.cloud.preview(
-                                camera, path, seconds=seconds, resolution=resolution, limit=limit
-                            )
-
-                        expected = None
-                    path, _ = await self.media.materialize(
-                        item.path,
-                        produce,
-                        settings,
-                        expected=expected,
-                        compatible=True,
-                        source_limit=96 * MIB if kind == "capture" else None,
+                elif kind == "archive":
+                    path, _ = await self.media.from_archive(
+                        item.path, self.cloud, camera, clip, settings, compatible=True
                     )
                     item.file = path.name
-            item.status = "ready"
-            item.expires = time.monotonic() + ASSET_TTL
+                else:
+
+                    async def produce(path, limit):
+                        await self.cloud.preview(
+                            camera, path, seconds=seconds, resolution=resolution, limit=limit
+                        )
+
+                    path, _ = await self.media.materialize(
+                        item.path, produce, settings, compatible=True, source_limit=96 * MIB
+                    )
+                    item.file = path.name
+            self.asset_ready(item)
         except (BridgeError, OSError) as exc:
-            item.status = "failed"
-            item.error = exc.code if isinstance(exc, BridgeError) else "media_failed"
-            self.service.db.event("WARNING", item.error, item.camera)
+            self.asset_failed(item, exc)
         finally:
             if item.status != "ready":
                 shutil.rmtree(item.path, ignore_errors=True)

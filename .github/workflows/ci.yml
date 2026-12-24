@@ -30,6 +30,8 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install -r requirements-runtime.txt '.[test,browser]'
           printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install WebKit for mobile browser tests
+        run: python -m playwright install --with-deps webkit
       - name: Check Python, frontend and deployment scripts
         run: |
           ruff check tapo_bridge tests deploy/ontapo_update.py
@@ -38,8 +40,10 @@ jobs:
           node --input-type=module --check < tapo_bridge/static/i18n.js
           node --input-type=module --check < tapo_bridge/static/client.js
           node --input-type=module --check < tapo_bridge/static/ontapo.js
+          node --input-type=module --check < tapo_bridge/static/pwa.js
+          node --check tapo_bridge/static/sw.js
           shellcheck -x deploy/*.sh
-      - name: Run unit, integration and Chromium tests
+      - name: Run unit, integration, Chromium and WebKit tests
         env:
           CHROMIUM_PATH: /usr/bin/chromium
         run: python -m pytest -q

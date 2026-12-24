@@ -1,6 +1,7 @@
 import {ontapoSettings} from "./ontapo.js";
 import {cameraClient} from "./client.js";
 import {words} from "./i18n.js";
+import {browserApp} from "./pwa.js";
 
 const $ = (selector) => document.querySelector(selector);
 const pages = {overview: "◫", cameras: "▣", live: "▷", archive: "◴", control: "⌖", telegram: "↗", history: "◷", cloud: "☁", settings: "⚙", logs: "≡"};
@@ -87,6 +88,7 @@ function applyPreferences() {
 
 function showAuth() {
   client.leave();
+  client.resetExport();
   renderId++;
   $("#shell").hidden = true;
   const auth = $("#auth");
@@ -95,17 +97,29 @@ function showAuth() {
     <div class="actions">${links()}</div><h1>${html(t("admin"))}</h1>
     <form data-form="admin">${field("password", "", {type: "password", required: true, autocomplete: "current-password", attrs: 'maxlength="256"'})}
     <div>${button("signIn", null, "primary")}</div></form></section>`;
+  pwa.mount();
 }
 
 function chrome() {
   $("#auth").hidden = true;
   $("#shell").hidden = false;
   $("#breadcrumb").textContent = t(page);
-  $("#nav").setAttribute("aria-label", t("overview"));
+  $("#nav").setAttribute("aria-label", t("navigation"));
+  $("#nav-toggle").textContent = t("navigation");
   $("#nav").innerHTML = Object.entries(pages).map(([key, icon]) => `<a href="#${key}" ${key === page ? 'aria-current="page"' : ""}>
     <span class="nav-icon" aria-hidden="true">${icon}</span>${html(t(key))}</a>`).join("");
   $("#controls").innerHTML = links() + button("logout", "logout");
+  pwa.mount();
 }
+
+function toggleMenu(open) {
+  $("#nav").dataset.expanded = String(open);
+  $("#nav-toggle").setAttribute("aria-expanded", String(open));
+}
+$("#nav-toggle").addEventListener("click", () => toggleMenu($("#nav").dataset.expanded !== "true"));
+$("#nav").addEventListener("click", (event) => {
+  if (event.target.closest("a")) toggleMenu(false);
+});
 
 function eventList(events) {
   if (!events.length) return empty("emptyEvents");
@@ -196,7 +210,8 @@ async function settings() {
   const data = await api("settings");
   const settings = Object.entries(settingGroups).map(([group, fields]) => section(group, `<div class="fields">
     ${fields.map((key) => field(key, data[key], {type: "number", required: true, attrs: 'min="0" step="1"'})).join("")}</div>`)).join("");
-  return heading("settings") + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>` + await ontapo.panel();
+  return heading("settings") + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>`
+    + pwa.panel() + await ontapo.panel();
 }
 
 function filterField(values) {
@@ -215,8 +230,9 @@ function paging(data) {
 }
 
 function table(columns, rows) {
-  return `<div class="table-wrap"><table><thead><tr>${columns.map((col) => `<th scope="col">${html(t(col))}</th>`).join("")}</tr></thead>
-    <tbody>${rows.join("")}</tbody></table></div>`;
+  return `<div class="table-wrap"><table role="table"><thead role="rowgroup"><tr role="row">${columns.map((col) =>
+    `<th role="columnheader" scope="col">${html(t(col))}</th>`).join("")}</tr></thead><tbody role="rowgroup">${rows.map((row) =>
+    `<tr role="row">${row.map((cell, index) => `<td role="cell"><span class="mobile-label" aria-hidden="true">${html(t(columns[index]))}</span><div>${cell}</div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 
 function query(key) {
@@ -239,8 +255,7 @@ async function history() {
     const detail = `<div class="stack">${destination}${job.error ? `<span>${html(t(job.error))}</span>` : ""}
       ${job.parts > 1 ? `<span class="small">${html(t("parts"))} ${job.delivered_parts}/${job.parts}</span>` : ""}
       ${job.state === "retry" ? `<span class="small">${html(t("nextRetry"))} ${timeTag(job.next_at)} · ${job.attempts}</span>` : ""}${actions}</div>`;
-    return `<tr><td>${html(job.camera)}</td><td>${timeTag(job.start)}</td><td>${timeTag(job.sent_at)}</td>
-      <td>${html(bytes(job.bytes))}</td><td>${badge(job.state)}</td><td>${detail}</td></tr>`;
+    return [html(job.camera), timeTag(job.start), timeTag(job.sent_at), html(bytes(job.bytes)), badge(job.state), detail];
   });
   return heading("history", button("refresh", "refresh")) + filteredPanel((data.length
     ? table(["camera", "recorded", "delivered", "size", "status", "error"], rows) : empty("emptyHistory")) +
@@ -249,8 +264,8 @@ async function history() {
 
 async function logs() {
   const data = await api("logs" + query("level"));
-  const rows = data.map((entry) => `<tr><td>${timeTag(entry.at)}</td><td>${badge(entry.level)}</td>
-    <td>${html(t(entry.code))}</td><td>${entry.camera_id || "—"}</td><td>${entry.job_id || "—"}</td></tr>`);
+  const rows = data.map((entry) => [timeTag(entry.at), badge(entry.level), html(t(entry.code)),
+    entry.camera_id || "—", entry.job_id || "—"]);
   return heading("logs", button("refresh", "refresh")) + filteredPanel((data.length
     ? table(["time", "level", "event", "cameraRef", "jobRef"], rows) : empty("emptyEvents")) +
     paging(data), filterField(["INFO", "WARNING", "ERROR"]));
@@ -258,6 +273,7 @@ async function logs() {
 
 const ontapo = ontapoSettings({api, t, html, section, button, badge, dateTime, toast});
 const client = cameraClient({api, t, html, button, field, heading, section, badge, dateTime, bytes, toast, render});
+const pwa = browserApp({t, html, button, section});
 const renderers = {overview, cameras, live: client.live, archive: client.archive, control: client.control,
   telegram, cloud, settings, history, logs};
 
@@ -268,6 +284,7 @@ async function render() {
   const next = Object.hasOwn(pages, locationPage) ? locationPage : "overview";
   if (page !== next) {
     filter = ""; before = "";
+    toggleMenu(false);
     $("#view").innerHTML = heading(next) + empty("loading");
   }
   page = next;
@@ -279,7 +296,7 @@ async function render() {
     if (id === renderId) {
       $("#view").innerHTML = content;
       client.mounted(page);
-      if (page === "settings") ontapo.mount();
+      if (page === "settings") { ontapo.mount(); pwa.mount(); }
     }
   } catch (error) {
     if (id === renderId) $("#view").innerHTML = heading(page, button("refresh", "refresh")) + empty(error.message);
@@ -346,6 +363,7 @@ document.addEventListener("click", async (event) => {
   element.disabled = true;
   try {
     if (action.startsWith("ui-")) { await client.action(action, element); return; }
+    if (action.startsWith("pwa-")) { await pwa.action(action); return; }
     if (action.startsWith("ontapo-")) { await ontapo.action(action); return; }
     if (action === "language") {
       language = language === "ru" ? "en" : "ru";
@@ -355,6 +373,7 @@ document.addEventListener("click", async (event) => {
       localStorage.setItem("tapo-theme", theme);
     } else if (action === "logout") {
       client.leave();
+      client.resetExport();
       await api("logout", "POST");
       authenticated = false;
     } else if (action === "discover") {
@@ -406,6 +425,7 @@ document.addEventListener("change", (event) => {
   render();
 });
 window.addEventListener("hashchange", render);
+pwa.start();
 applyPreferences();
 try {
   await api("overview");

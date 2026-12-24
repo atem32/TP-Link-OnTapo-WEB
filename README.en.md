@@ -35,6 +35,18 @@ The default poll interval is 30 seconds. The scanner uses the camera's calendar 
 - **SD archive** shows the camera-local calendar, timeline, continuous recordings and events. Play, download or enqueue a selected clip using the microSD archive. Delivery status and deduplication are shared with the automatic queue.
 - **Camera controls** show firmware, hardware revision, components, clock, orientation, SD status and readable settings. Where PTZ is reported, set a step or recall a saved position. Gateway-restricted settings are shown as read-only when their getters succeed. Camera and microSD monitoring alerts can also be enabled here.
 
+### Download microSD recordings
+
+Select up to 200 recordings across dates for one camera, or export all finished recordings for a day or a range of up to 62 days. A day or range export includes both continuous recordings and events. The archive page shows the preparation phase, completed recording count and file sizes. Download one recording as MP4 or several as a ZIP with uncompressed MP4 entries.
+
+Use **Cancel preparation** to stop the server job. After saving starts, the browser shows transfer progress and provides the download cancel control. Use **Remove from server** to discard the prepared file. Unclaimed results expire after 15 minutes. Preparation stops if the browser stops checking the job for three minutes. The system spool limit and free-space reserve apply to exports. If the archive exceeds the available space, adjust the limit or export a shorter range. Telegram jobs can use the relay between exported clips.
+
+### Install as a browser app
+
+On Windows and macOS, access the server over HTTPS or from a loopback address. In Chrome or Edge, use the install command in the address bar or browser menu. **Settings → Browser app** also offers installation when the browser exposes it. The launcher opens Tapo Cloud Bridge in its own window. You can continue to use the regular browser tab. [Chrome help](https://support.google.com/chrome/answer/9658361) · [Edge help](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge)
+
+The service worker caches the public offline screen and its stylesheet. The dashboard, credentials, protected API responses and video are fetched from the server. An open window offers a reload when a new interface version becomes available. Finish your current operation before reloading. The existing administrator sign-in applies in both modes.
+
 ## Queue and storage
 
 - One delivery worker limits cloud playback and upload concurrency. Camera polling runs independently across cameras. FFmpeg remuxes supported video codecs to MP4, transcodes incompatible video to H.264 and converts audio to AAC as needed.
@@ -82,12 +94,15 @@ python3.13 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements-runtime.txt '.[test,browser]'
 python -m playwright install --no-shell chromium
+python -m playwright install --with-deps webkit
 pytest -q
 tapo-bridge admin
 tapo-bridge serve
 ```
 
 Media tests require `ffmpeg`, `ffprobe`, and `prlimit`. GitHub Actions test pushes to `main`, pull requests and version tags. A passing tag named `vX.Y.Z` that matches the package version publishes an archive, Python packages and their checksums.
+
+Browser tests use desktop Chromium, a Chromium Android phone profile, and WebKit iPhone and iPad profiles. Physical-device acceptance covers Chrome for Android, Safari for iOS, OS download dialogs and Chrome or Edge standalone installation on Windows and macOS.
 
 ### Checks requiring real equipment
 

@@ -2,17 +2,25 @@
 <html lang="ru" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#151a2f">
   <title>Tapo Cloud Bridge</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
   <link rel="stylesheet" href="/static/style.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
+  <div id="pwa-update" class="update-notice" hidden></div>
   <div id="shell" class="shell" hidden>
     <aside class="sidebar">
-      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"></span><span>Tapo<br> Cloud Bridge</span></a>
-      <nav id="nav" aria-label="Navigation"></nav>
+      <div class="sidebar-head">
+        <a class="brand" href="#overview"><span class="mark" aria-hidden="true"></span><span>Tapo<br> Cloud Bridge</span></a>
+        <button id="nav-toggle" class="btn menu-toggle" type="button" aria-controls="nav" aria-expanded="false"></button>
+      </div>
+      <nav id="nav" aria-label="Navigation" data-expanded="false"></nav>
     </aside>
     <main>
       <header class="topbar"><span id="breadcrumb"></span><div id="controls" class="actions"></div></header>

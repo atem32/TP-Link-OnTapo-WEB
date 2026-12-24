@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.4.0
+
+- Install Tapo Cloud Bridge as a standalone browser app with an offline page and an update prompt. The service worker caches only the public offline page and its stylesheet.
+- Use the main sections, calendar, inline players and PTZ controls on touch screens in portrait or landscape.
+- Export selected microSD recordings, an entire day or a date range as MP4 or ZIP. The archive page shows preparation progress, supports cancellation and shares the camera playback lock with Telegram delivery.
+- Run desktop Chromium tests and mobile and tablet browser profiles in Chromium and WebKit.
+
 ## 0.3.0
 
 - Manage OnTapo from System Settings, with the PyPI catalog, version notes, manual selection, update policies and installation history.
