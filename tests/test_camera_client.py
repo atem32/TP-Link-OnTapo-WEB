@@ -76,8 +76,16 @@ class SimDevice:
             if method == "get_firmware_status":
                 return {"cloud_config": {"upgrade_status": {"state": "normal"}}}
             if method == "get_last_alarm":
+                if variant == "shared":
+                    raise CloudError(403, "fixture detail never returned")
+                now = self.state.setdefault("recorded", int(time.time()) - 420)
                 return {
-                    "system": {"last_alarm_info": {"last_alarm_type": "motion", "last_alarm_time": "1"}}
+                    "system": {
+                        "last_alarm_info": {
+                            "last_alarm_type": "motion",
+                            "last_alarm_time": str(now + 22),
+                        }
+                    }
                 }
             if method == "recording_dates":
                 return [datetime.now(UTC).strftime("%Y%m%d")]
@@ -198,7 +206,7 @@ async def test_archive_independent_of_history_and_manual_delivery(tmp_path):
             assert listing["offset"] == 10_800
             assert listing["next_midnight"] - listing["midnight"] == 86400
             (clip,) = listing["clips"]
-            assert clip["video_type"] == 2 and clip["settled"]
+            assert clip["video_type"] == 2 and clip["settled"] and clip["event_type"] == "unknown"
             body = {key: clip[key] for key in ["start", "end"]} | {"day": day}
             first = (await client.post("/api/archive/2/send", json=body, headers=HEADERS)).json()
             assert (await client.post("/api/archive/2/send", json=body, headers=HEADERS)).json() == first

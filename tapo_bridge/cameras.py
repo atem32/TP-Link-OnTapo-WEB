@@ -33,7 +33,6 @@ READINGS = {
     "lamp_config": "get_whitelamp_config",
     "alarm": "get_alert_config",
     "push": "get_notifications",
-    "last_alarm": "get_last_alarm",
     "patrol_status": "get_patrol_status",
     "patrol": "get_patrol_info",
     "patrol_action": "get_patrol_action",
@@ -206,7 +205,10 @@ class Cameras:
             "surveyed": cached["surveyed"],
             "ontapo": ONTAPO_VERSION,
             "connection": self.connection(camera, readings),
-            "features": {key: readings.get(key, {"state": "unverified"}) for key in BASE | READINGS},
+            "features": {
+                **{key: readings.get(key, {"state": "unverified"}) for key in BASE | READINGS},
+                "last_alarm": self.service.alarms.view(camera["id"]),
+            },
             "controls": self.controls(readings),
         }
 
@@ -221,6 +223,7 @@ class Cameras:
 
     async def profile(self, key, *, force=False):
         camera = self.camera(key)
+        await self.service.alarms.observe(camera)
         cached = self.cached(key)
         if not force and cached["surveyed"] and time.time() - cached["surveyed"] < CACHE_SECONDS:
             return self.view(camera, cached)

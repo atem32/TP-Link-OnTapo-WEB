@@ -112,7 +112,9 @@ def create_client_router(access):
         if day == date.max:
             raise HTTPException(422, "archive_range")
         camera = cameras.camera(camera_id)
+        await service.alarms.observe(camera)
         clips = await cameras.day(camera, day.isoformat())
+        alarms = service.db.correlate_alarms(camera_id, clips)
         settled = time.time() - service.db.settings().settle_seconds
         approximate = False
         if camera["timezone"]:
@@ -124,31 +126,40 @@ def create_client_router(access):
                 zone, approximate = UTC, True
         midnight = datetime.combine(day, wall_time.min, zone)
         tomorrow = datetime.combine(day + timedelta(days=1), wall_time.min, zone)
+        rows = []
+        for clip in clips:
+            if kind != "all" and clip.video_type != (1 if kind == "continuous" else 2):
+                continue
+            start, end = int(clip.start.timestamp()), int(clip.end.timestamp())
+            category = alarms.event(start, end)
+            rows.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "video_type": clip.video_type,
+                    "settled": end <= settled,
+                    "event_type": category or ("unknown" if clip.video_type == 2 else None),
+                }
+            )
         return {
             "midnight": int(midnight.timestamp()),
             "next_midnight": int(tomorrow.timestamp()),
             "offset": int(midnight.utcoffset().total_seconds()),
             "approximate": approximate,
-            "clips": [
-                {
-                    "start": int(clip.start.timestamp()),
-                    "end": int(clip.end.timestamp()),
-                    "video_type": clip.video_type,
-                    "settled": clip.end.timestamp() <= settled,
-                }
-                for clip in clips
-                if kind == "all" or clip.video_type == (1 if kind == "continuous" else 2)
-            ],
+            "clips": rows,
         }
 
-    async def find_clip(camera, body, cameras, service):
+    async def find_clip(camera, body, cameras, service, *, annotate=False):
         if body.day > date.today() + timedelta(days=2):
             raise HTTPException(422, "archive_range")
         clips = await cameras.day(camera, body.day.isoformat())
         selected = next(
             (clip for clip in reversed(clips) if int(clip.start.timestamp()) == body.start), None
         )
-        return check_clip(selected, body, time.time() - service.db.settings().settle_seconds)
+        clip = check_clip(selected, body, time.time() - service.db.settings().settle_seconds)
+        if annotate:
+            service.db.correlate_alarms(camera["id"], clips)
+        return clip
 
     @router.post("/archive/{camera_id}/prepare", status_code=202)
     async def prepare(camera_id: int, body: ArchiveClip, request: Request):
@@ -168,7 +179,8 @@ def create_client_router(access):
     async def archive_send(camera_id: int, body: ArchiveClip, request: Request):
         cameras, _, service = objects(request)
         camera = cameras.camera(camera_id)
-        clip = await find_clip(camera, body, cameras, service)
+        await service.alarms.observe(camera)
+        clip = await find_clip(camera, body, cameras, service, annotate=True)
         job = service.db.manual_job(
             camera_id,
             int(clip.start.timestamp()),

@@ -211,6 +211,15 @@ Object.assign(words, {
 
 Object.assign(words, {
   navigation: ["Menu", "Меню"],
+  noCameraAlarms: ["No timestamped event observed yet.", "Пока нет обнаруженных событий с отметкой времени."],
+  camera_alarm_not_implemented: ["This OnTapo version does not expose the latest alarm.", "Эта версия OnTapo не предоставляет последнее событие."],
+  alarmType_motion: ["Motion detected", "Обнаружено движение"],
+  alarmType_person: ["Person detected", "Обнаружен человек"],
+  alarmType_animal: ["Animal detected", "Обнаружено животное"],
+  alarmType_vehicle: ["Vehicle detected", "Обнаружен автомобиль"],
+  alarmType_other: ["Other event detected", "Обнаружено другое событие"],
+  alarmType_unknown: ["Event — type unknown", "Событие — тип неизвестен"],
+  captionLanguage: ["Video caption language", "Язык подписей к видео"],
   pwa: ["Browser app", "Установка приложения"],
   pwaHelp: ["Use the install command in Chrome or Edge to open Tapo Cloud Bridge in its own window.", "Используйте команду установки в Chrome или Edge, чтобы открывать Tapo Cloud Bridge в отдельном окне."],
   pwaSecure: ["Installation requires HTTPS or access through localhost.", "Для установки нужен HTTPS или доступ через localhost."],

@@ -65,6 +65,7 @@ class TelegramAPI(Input):
 class TelegramConfig(Route):
     token: SecretStr | None = None
     clear_token: bool = False
+    caption_language: Literal["ru", "en"] | None = None
 
     @field_validator("token")
     @classmethod

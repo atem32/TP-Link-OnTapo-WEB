@@ -23,7 +23,8 @@
 | `Device.get_patrol_status`, `get_patrol_info`, `get_patrol_action`, `get_target_track` | Состояние, настройки и действие патруля, параметры автосопровождения. Запись этих параметров публичным API не подтверждена. |
 | `Device.get_privacy_mode`, `get_day_night_mode` | Текущие параметры приватности и ночного режима. |
 | `Device.get_motion_detection`, `get_person_detection`, `get_tamper_detection`, `get_linecrossing_detection`, `get_intrusion_detection` | Конфигурация детекторов и зон по доступности прошивки и аккаунта. |
-| `Device.get_notifications`, `get_alert_config`, `get_last_alarm` | Push, параметры тревоги и последнее известное тревожное событие. |
+| `Device.get_notifications`, `get_alert_config` | Push и параметры тревоги. |
+| `Device.get_last_alarm` | Последнее событие с отметкой времени. Bridge сохраняет увиденные события отдельно для каждой камеры, показывает последнее на странице камеры и добавляет тип в архив и подписи Telegram при однозначном совпадении. |
 | `Device.get_whitelamp_status`, `get_whitelamp_config` | Состояние и параметры прожектора. |
 | `Device.get_stream_capability`, `get_circular_recording`, `get_firmware_status` | Характеристики видеопотока, перезапись карты и состояние обновления прошивки. |
 | `Device.set_privacy_mode`, `set_day_night_mode`, `set_motion_detection`, `set_notifications` | Изменение блокируется облачным шлюзом в проверенных upstream конфигурациях. Панель показывает значения только для чтения. |
@@ -36,11 +37,23 @@
 
 - Фактические ответы модели и аккаунта отображаются как «Работает», «Не проверено», «Не поддерживается», «Ограничено облаком или аккаунтом», «Временно недоступно» или «Нет реализации в OnTapo». Проверка доступных возможностей только читает данные. Первый PTZ-вызов выполняется по явной команде пользователя.
 - В текущем OnTapo нет двустороннего аудио, записи параметров патруля, управления обновлением прошивки или подтверждённого управления прожектором. `get_firmware_status` сообщает состояние, а `get_whitelamp_status` читает прожектор.
-- `get_last_alarm` возвращает последнее событие с типом и временем. Повторы, непрерывная запись, задержка записи на карту и отсутствие признака закрытия сегмента не позволяют заменить им поиск по индексу microSD. В этой версии тревога выводится для просмотра и не изменяет плановый опрос.
+- `get_last_alarm` предоставляет только последнее событие. Если между опросами произошло несколько событий, предыдущие могут быть пропущены. Готовность записи по-прежнему определяется по индексу microSD. Для события без записи отдельное уведомление Telegram не создаётся.
 - Список компонентов не удостоверяет права пользователя с общим доступом. Bridge проверяет конкретный запрос, оставляя живой просмотр и архив доступными для попытки даже при отказе чтения настроек. Компонент PTZ должен быть заявлен камерой, после чего первый выбранный оператором вызов показывает реальное ограничение шлюза или аккаунта.
+
+## Типы событий / Alarm types
+
+| Категория / Category | Подтверждение в OnTapo 0.1.0 / Evidence |
+| --- | --- |
+| Движение / Motion | Подтверждено опубликованным примером `getLastAlarmInfo` с `last_alarm_type = motion` и временем в Unix-секундах. |
+| Человек, животное, автомобиль / Person, animal, vehicle | Переводы подготовлены. Публичный пример OnTapo 0.1.0 не подтверждает значения для этих категорий. |
+| Другие типы / Other categories | Код из ответа отображается как неизвестный до подтверждения его значения. Настройки детекторов и тип записи microSD сами по себе не определяют тип события. |
+
+[Пример ответа OnTapo](https://github.com/noriellecruz/ontapo/blob/a387f6abddb72f7e6eea72b374df5ad189da1f5f/docs/research/captured-catalog.json#L454-L471)
 
 ## C520WS V2 acceptance
 
 Check the owner and shared accounts separately. Verify discovery, MFA and token rotation, hardware and firmware fields, component flags, HD and VGA decoding, live AAC or private G.711 audio, snapshot and short capture, camera-local midnight, same-day SD index completion, playback and byte-range seeking, account-limited settings, motor direction and preset recall. Test continuous footage, disk-state changes, offline and recovery notifications, manual delivery while the automatic queue is active, and restoring a local Bot API connection. Actual reboot support requires separate model/firmware and cloud verification before the control can be enabled.
 
 Для приёмки на C520WS V2 отдельно проверьте владельца и пользователя с общим доступом, MFA, ротацию сессии, данные прошивки и компонентов, HD/VGA и звук, снимки, PTZ и позиции, живой и архивный просмотр, доступность сегодняшних записей и переключение даты. Необходима проверка оповещений при сбое microSD и отключении камеры, ручной и фоновой доставки, а также реальной отправки через локальный Bot API в назначенную тему.
+
+Для событий C520WS V2 проверьте доступность `get_last_alarm()` для владельца и общего доступа, фактическое время события и его совпадение с границами записи. По возможности отдельно вызовите детекции человека, животного и автомобиля, чтобы подтвердить значения, возвращаемые этой моделью и прошивкой.

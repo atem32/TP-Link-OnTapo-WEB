@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 
+from .alarms import AlarmInterval, intervals, matches
 from .config import CameraConfig, Settings
 
 log = logging.getLogger("tapo_bridge")
@@ -108,6 +109,57 @@ class DB:
 
     def camera(self, camera_id):
         return self.one("SELECT * FROM cameras WHERE id=?", (camera_id,))
+
+    def remember_alarm(self, camera_id, occurred_at, raw_type):
+        with self.transaction():
+            return bool(
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO camera_alarms(camera_id,occurred_at,raw_type) VALUES (?,?,?)",
+                    (camera_id, occurred_at, raw_type),
+                ).rowcount
+            )
+
+    def latest_alarm(self, camera_id):
+        return self.one(
+            """SELECT occurred_at,CASE WHEN count(*)=1 THEN min(raw_type) ELSE '' END AS raw_type
+               FROM camera_alarms WHERE camera_id=? GROUP BY occurred_at ORDER BY occurred_at DESC LIMIT 1""",
+            (camera_id,),
+        )
+
+    def alarms_in(self, camera_id, start, end, limit=-1):
+        return AlarmInterval(
+            self.all(
+                """SELECT occurred_at,raw_type,clip_start,clip_end,ambiguous FROM camera_alarms
+                   WHERE camera_id=? AND occurred_at>=? AND occurred_at<? ORDER BY occurred_at
+                   LIMIT ?""",
+                (camera_id, start, end, limit),
+            )
+        )
+
+    def correlate_alarms(self, camera_id, clips):
+        recordings = intervals(clips)
+        if not recordings:
+            return AlarmInterval([])
+        first, last = recordings[0][0], max(end for _, end in recordings)
+        observed = self.alarms_in(camera_id, first, last)
+        changes = []
+        for alarm, start, end, ambiguous in matches(recordings, observed.rows):
+            if alarm["ambiguous"] or (start, end, ambiguous) == (
+                alarm["clip_start"],
+                alarm["clip_end"],
+                alarm["ambiguous"],
+            ):
+                continue
+            changes.append((start, end, ambiguous, camera_id, alarm["occurred_at"], alarm["raw_type"]))
+            alarm.update(clip_start=start, clip_end=end, ambiguous=ambiguous)
+        if changes:
+            with self.transaction():
+                self.conn.executemany(
+                    """UPDATE camera_alarms SET clip_start=?,clip_end=?,ambiguous=?
+                       WHERE camera_id=? AND occurred_at=? AND raw_type=?""",
+                    changes,
+                )
+        return observed
 
     def record_ontapo_environment(self, version):
         previous = self.get("ontapo_environment")
@@ -289,7 +341,7 @@ class DB:
 
     def next_job(self, now, global_chat, cloud_ready):
         return self.one(
-            """SELECT j.*,c.device_id,c.host,coalesce(nullif(c.label,''),c.name) AS camera,
+            """SELECT j.*,c.device_id,c.host,c.model,c.timezone,coalesce(nullif(c.label,''),c.name) AS camera,
                       c.chat_id AS override_chat,c.topic_id AS override_topic
                FROM jobs j JOIN cameras c ON c.id=j.camera_id
                WHERE j.state IN ('pending','retry','ready') AND j.next_at<=?
@@ -414,6 +466,12 @@ class DB:
     def prune(self, before):
         with self.transaction():
             self.conn.execute("DELETE FROM events WHERE at<?", (before,))
+            self.conn.execute(
+                """DELETE FROM camera_alarms AS old WHERE occurred_at<?
+                   AND occurred_at < (SELECT max(occurred_at) FROM camera_alarms
+                                      WHERE camera_id=old.camera_id)""",
+                (before,),
+            )
             self.conn.execute("DELETE FROM camera_alerts WHERE at<? AND state!='pending'", (before,))
             self.conn.execute(
                 "DELETE FROM jobs WHERE updated<? AND state IN ('sent','discarded')", (before,)

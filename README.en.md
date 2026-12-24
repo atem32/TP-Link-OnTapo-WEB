@@ -35,6 +35,12 @@ The default poll interval is 30 seconds. The scanner uses the camera's calendar 
 - **SD archive** shows the camera-local calendar, timeline, continuous recordings and events. Play, download or enqueue a selected clip using the microSD archive. Delivery status and deduplication are shared with the automatic queue.
 - **Camera controls** show firmware, hardware revision, components, clock, orientation, SD status and readable settings. Where PTZ is reported, set a step or recall a saved position. Gateway-restricted settings are shown as read-only when their getters succeed. Camera and microSD monitoring alerts can also be enabled here.
 
+### Camera events
+
+Bridge reads `get_last_alarm()` during polls of enabled cameras and when an administrator opens a camera profile or its archive. Timestamped observations are stored in SQLite and deduplicated by camera, timestamp and returned type. The method exposes only the latest alarm, so earlier events between polls can be missed. Older observations follow the history retention setting. The latest known event stays available on the camera page.
+
+Bridge correlates the event timestamp with the recording's inclusive start and exclusive end on the same camera. It assigns a type when exactly one observed event and one indexed recording match. An unclassified event recording shows **Event — type unknown** in the archive and **Event detected** in English Telegram captions. Select the caption language under **Telegram**. Recording readiness still comes from the microSD index. [Verified types and limitations](docs/ontapo-api.md#типы-событий--alarm-types)
+
 ### Download microSD recordings
 
 Select up to 200 recordings across dates for one camera, or export all finished recordings for a day or a range of up to 62 days. A day or range export includes both continuous recordings and events. The archive page shows the preparation phase, completed recording count and file sizes. Download one recording as MP4 or several as a ZIP with uncompressed MP4 entries.

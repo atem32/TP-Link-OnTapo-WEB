@@ -186,7 +186,11 @@ async function telegram() {
   const data = await api("telegram");
   return heading("telegram") + section("defaultRoute", `<form data-form="telegram"><div class="fields">
     ${field("token", "", {type: "password", autocomplete: "off", placeholder: data.has_token ? "tokenSaved" : "tokenMissing"})}
-    ${routeFields(data)}</div><p class="hint">${html(t("topicHint"))}</p><div class="actions">
+    ${routeFields(data)}<label class="field">${html(t("captionLanguage"))}
+      <select name="caption_language">
+        <option value="ru" ${data.caption_language === "ru" ? "selected" : ""}>Русский</option>
+        <option value="en" ${data.caption_language === "en" ? "selected" : ""}>English</option>
+      </select></label></div><p class="hint">${html(t("topicHint"))}</p><div class="actions">
     ${button("save", null, "primary")}${button("test", "telegram-test")}
     ${data.has_token ? button("clearToken", "telegram-clear", "danger") : ""}</div></form>`) + await client.telegramApi();
 }
@@ -317,7 +321,8 @@ async function submit(kind, fields, id) {
     await api(`cameras/${id}/backfill`, "POST", {...fields, confirmed: true});
     toast("backfill_requested");
   } else if (kind === "telegram") {
-    const saved = await api("telegram", "PUT", {...route(fields), token: fields.token.trim() || null});
+    const saved = await api("telegram", "PUT", {...route(fields), token: fields.token.trim() || null,
+      caption_language: fields.caption_language});
     const token = document.querySelector('form[data-form="telegram"] input[name="token"]');
     if (token) {
       token.value = "";

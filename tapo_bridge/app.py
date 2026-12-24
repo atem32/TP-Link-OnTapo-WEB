@@ -435,6 +435,7 @@ def create_app(
     @app.get("/api/telegram", dependencies=access)
     async def get_telegram(service=Depends(get_service)):
         return {
+            "caption_language": "ru",
             **service.db.get("telegram_route", {}),
             "has_token": bool(service.vault.read("telegram")),
         }
@@ -445,7 +446,15 @@ def create_app(
             service.vault.remove("telegram")
         elif body.token:
             service.vault.write("telegram", body.token.get_secret_value())
-        service.db.put("telegram_route", {"chat_id": body.chat_id, "topic_id": body.topic_id})
+        previous = service.db.get("telegram_route", {})
+        service.db.put(
+            "telegram_route",
+            {
+                "chat_id": body.chat_id,
+                "topic_id": body.topic_id,
+                "caption_language": body.caption_language or previous.get("caption_language", "ru"),
+            },
+        )
         service.telegram_after = 0
         service.db.put("telegram_after", 0)
         service.wake()

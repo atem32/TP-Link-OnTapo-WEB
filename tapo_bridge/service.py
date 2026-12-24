@@ -2,9 +2,10 @@ import asyncio
 import random
 import shutil
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .alarms import CameraAlarms, video_caption
 from .errors import BridgeError
 from .telegram import PUBLIC
 
@@ -22,6 +23,7 @@ class Service:
         self.telegram = telegram
         self.media = media
         self.clock = clock
+        self.alarms = CameraAlarms(db, cloud, clock)
         self.poll_wake = asyncio.Event()
         self.work_wake = asyncio.Event()
         self.tasks = []
@@ -103,6 +105,7 @@ class Service:
     async def poll_camera(self, camera, settings):
         now = int(self.clock())
         key, revision = camera["id"], camera["revision"]
+        await self.alarms.observe(camera)
         zone = await self.camera_zone(camera, now)
         today = datetime.fromtimestamp(now, zone).date()
         yesterday = today - timedelta(days=1)
@@ -118,9 +121,11 @@ class Service:
             days.add(cursor)
         if manual and manual <= today:
             days.add(manual)
+        indexed = []
         for day in sorted(days, reverse=True):
             day_key = day.isoformat()
             clips = await self.cloud.search(camera, day_key)
+            indexed.extend(clips)
             scan_time = int(self.clock())
             settled = self.db.scan(
                 key,
@@ -135,6 +140,7 @@ class Service:
                 self.db.advance(key, day_key, manual=True)
             if settled and day == cursor and day < yesterday:
                 self.db.advance(key, day_key, manual=False)
+        self.db.correlate_alarms(key, indexed)
         self.db.poll_status(key, revision, "online", int(self.clock()))
         self.work_wake.set()
 
@@ -324,10 +330,11 @@ class Service:
         if part["bytes"] > settings.telegram_bytes:
             self.db.update_job(job["id"], "oversize", error="telegram_oversize")
             return True
-        started = datetime.fromtimestamp(job["start"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        caption = f"{job['camera']} · {started}"
-        if len(parts) > 1:
-            caption += f" · {part['number']}/{len(parts)}"
+        start, end = job["start"], job["end"]
+        alarm = self.db.alarms_in(job["camera_id"], start, end, limit=2).event(start, end)
+        caption = video_caption(
+            job, alarm, route.get("caption_language", "ru"), part["number"], len(parts)
+        )
         self.db.intent(job["id"], part["number"], chat, topic)
         try:
             async with self.telegram_lock:

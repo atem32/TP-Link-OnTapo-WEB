@@ -167,10 +167,12 @@ def test_sections_forms_theme_language_and_mobile(browser_url):
             timeout=10000
         )
         playwright.expect(page.get_by_role("button", name="Up", exact=True)).to_be_enabled()
+        playwright.expect(page.get_by_text("Motion detected", exact=True)).to_be_visible()
         playwright.expect(page.get_by_text("Relay support for reboot is unverified.")).to_be_visible()
         page.locator("#nav").get_by_role("link", name="SD archive", exact=True).click()
         playwright.expect(page.get_by_role("heading", name="Recording calendar")).to_be_visible()
         playwright.expect(page.get_by_role("button", name="Play / download").first).to_be_visible()
+        playwright.expect(page.get_by_text("Motion detected", exact=True)).to_be_visible()
         page.locator("#nav").get_by_role("link", name="Live video", exact=True).click()
         page.get_by_role("button", name="Play live").click()
         video = page.locator(".screen video")
@@ -405,6 +407,7 @@ def test_touch_archive_ptz_video_and_navigation(browser_url, engine, profile, la
         page.get_by_role("heading", name="Driveway").wait_for()
         go(page, "SD archive", touch=True)
         page.locator('#nav[data-expanded="false"]').wait_for(state="attached")
+        playwright.expect(page.get_by_text("Motion detected", exact=True)).to_be_visible()
         today = page.locator('.calendar button[aria-pressed="true"]')
         assert today.bounding_box()["height"] >= 44
 

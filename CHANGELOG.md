@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.5.0
+
+- Read each active camera's latest alarm through OnTapo and retain observed events in SQLite.
+- Show the latest event on the camera page and add event labels to microSD recordings and Telegram video captions when the camera and timestamps give an unambiguous match.
+- Recognize the upstream-confirmed `motion` value. Display other observed values as unknown until their meanings are verified.
+- Preserve the recording poller, delivery queue and existing receipts through an additive migration.
+
 ## 0.4.0
 
 - Install Tapo Cloud Bridge as a standalone browser app with an offline page and an update prompt. The service worker caches only the public offline page and its stylesheet.

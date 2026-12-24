@@ -16,7 +16,7 @@ function loadHls() {
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const selectionLimit = 200;
 const readable = ["privacy", "night", "motion", "person", "line", "intrusion", "tamper", "lamp",
-  "lamp_config", "alarm", "push", "last_alarm", "patrol_status", "patrol", "patrol_action", "tracking", "stream", "loop"];
+  "lamp_config", "alarm", "push", "patrol_status", "patrol", "patrol_action", "tracking", "stream", "loop"];
 
 export function cameraClient(ui) {
   const {api, t, html, button, field, heading, section, badge, dateTime, bytes, toast} = ui;
@@ -227,6 +227,15 @@ export function cameraClient(ui) {
     return `<div class="line"><span>${label(key)}</span><strong>${html(value ?? "—")}</strong></div>`;
   }
 
+  function lastAlarm(data = {state: "unverified"}) {
+    const observed = data.latest;
+    const detail = observed ? `<p><strong>${label(`alarmType_${observed.type}`)}</strong></p>
+        <time datetime="${new Date(observed.at * 1000).toISOString()}">${html(
+          new Intl.DateTimeFormat(document.documentElement.lang, {dateStyle: "medium", timeStyle: "medium"})
+            .format(new Date(observed.at * 1000)))}</time>` : `<p class="hint">${label("noCameraAlarms")}</p>`;
+    return section("last_alarm", `${detail}${explanation(data)}`, badge(data.state));
+  }
+
   function microSD(data) {
     const card = data?.value;
     if (!card) return section("sd", `${badge(data?.state || "unverified")} ${explanation(data || {})}`);
@@ -292,7 +301,7 @@ export function cameraClient(ui) {
       <label class="check"><input type="checkbox" name="connection" ${notices.connection ? "checked" : ""}> ${label("monitorConnection")}</label>
       <label class="check"><input type="checkbox" name="storage" ${notices.storage ? "checked" : ""}> ${label("monitorStorage")}</label>
       <div>${button("save", null, "primary")}</div></form>`);
-    return head + pick + `<div class="control-grid"><div class="stack">${device}${microSD(data.features.sd)}</div>
+    return head + pick + `<div class="control-grid"><div class="stack">${device}${lastAlarm(data.features.last_alarm)}${microSD(data.features.sd)}</div>
       <div class="stack">${controls}${monitoring}</div></div>` +
       section("cameraParameters", `<p class="hint">${label("cloudReadOnly")}</p>
         <div class="reading-grid">${readable.map((key) => parameter(key, data.features[key])).join("")}</div>`);
@@ -492,7 +501,8 @@ export function cameraClient(ui) {
         <input type="checkbox" data-clip-select="${index}" aria-label="${label("archivePick")} ${wall(clip.start, archive.offset)}"
           ${checkedClips.has(clipKey(clip)) ? "checked" : ""} ${clip.settled ? "" : "disabled"}>
         <span><strong>${wall(clip.start, archive.offset)}–${wall(clip.end, archive.offset)}</strong>
-          <span class="small">${label(clip.video_type === 1 ? "continuous" : clip.video_type === 2 ? "events" : "unknown")}</span></span></label>
+          <span class="small">${label(clip.video_type === 1 ? "continuous" : clip.video_type === 2 ? "events" : "unknown")}</span>
+          ${clip.event_type ? `<span class="small">${label(`alarmType_${clip.event_type}`)}</span>` : ""}</span></label>
       <span class="actions">${clip.settled ? button("playDownload", "ui-archive-play", "", `data-item="${index}"`) +
         button("downloadMP4", "ui-export-clip", "", `data-item="${index}"`) +
         button("telegramSend", "ui-archive-send", "", `data-item="${index}"`) : badge("archive_clip_growing")}</span></li>`;

@@ -9,6 +9,7 @@ from tapo_bridge.service import Service
 
 class SimulatedIndex:
     usable = True
+    generation = 0
 
     def __init__(self):
         self.days = {}
@@ -17,6 +18,12 @@ class SimulatedIndex:
 
     async def camera_time(self, camera):
         return datetime.now(self.zone)
+
+    async def device(self, camera, operation):
+        return await operation(self)
+
+    async def get_last_alarm(self):
+        return {"system": {}}
 
     async def search(self, camera, day):
         self.queries.append(day)

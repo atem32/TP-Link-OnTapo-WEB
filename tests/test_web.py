@@ -70,6 +70,7 @@ async def test_telegram_save_mask_test_and_clear(client, caplog):
         "chat_id": "-1001234",
         "topic_id": 89,
         "has_token": True,
+        "caption_language": "ru",
     }
     assert (await client.post("/api/telegram/test?language=ru", headers=HEADERS)).json() == {"ok": True}
     assert (await client.post("/api/telegram/test", headers=HEADERS)).status_code == 429
