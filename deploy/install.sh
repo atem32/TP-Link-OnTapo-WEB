@@ -71,7 +71,7 @@ cleanup() {
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
-trap 'printf "Tapo Cloud Bridge: installation stopped at line %s. Check the preceding error.\n" "$LINENO" >&2' ERR
+trap 'if (( BASH_SUBSHELL == 0 )); then printf "Tapo Cloud Bridge: installation stopped at line %s. Check the preceding error.\n" "$LINENO" >&2; fi' ERR
 
 if (( !rollback )); then
     apt-get update
@@ -157,6 +157,7 @@ fi
 
 source_dir=$(/usr/bin/python3 -I - "$scratch/bridge.tar.gz" "$scratch" "${tag:-}" <<'PY'
 import re
+import shutil
 import sys
 import tarfile
 import tomllib
@@ -175,7 +176,16 @@ with tarfile.open(sys.argv[1], "r:gz") as archive:
     if len(roots) != 1 or sum(member.size for member in members) > 100_000_000:
         raise SystemExit("Unexpected release archive layout or size.")
     source = target / roots.pop()
-    archive.extractall(target, members=members, filter="data")
+    # Debian 12's system Python may not have tar extraction filters.
+    # Create validated regular files ourselves, ignoring owner and special modes.
+    for path, member in zip(paths, members):
+        destination = target / path
+        if member.isdir():
+            destination.mkdir(parents=True, exist_ok=True)
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as content, destination.open("xb") as output:
+                shutil.copyfileobj(content, output)
 version = tomllib.loads((source / "pyproject.toml").read_text())["project"]["version"]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or tuple(map(int, version.split("."))) < (0, 5, 0):
     raise SystemExit("The installer requires a stable release from 0.5.0 onward.")

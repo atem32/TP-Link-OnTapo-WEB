@@ -23,16 +23,21 @@ require_root() {
     flock -n 9 || { echo 'Another Tapo Bridge installation or update is running.' >&2; exit 1; }
 }
 
+deployment_python() {
+    if [[ -x $app_root/python-3.13/bin/python3 ]]; then
+        printf '%s\n' "$app_root/python-3.13/bin/python3"
+    else
+        printf '%s\n' /usr/bin/python3
+    fi
+}
+
 candidate() {
-    local source=$1
+    local source=$1 python
+    python=$(deployment_python)
     # The release is owned by root. The service has read/execute access only.
     version_dir=$(mktemp -d "$app_root/releases/release.XXXXXXXX")
     chmod 0755 "$version_dir"
     install -d -m 0755 "$version_dir/environments"
-    local python=/usr/bin/python3
-    if [[ -x $app_root/python-3.13/bin/python3 ]]; then
-        python=$app_root/python-3.13/bin/python3
-    fi
     "$python" -m venv "$version_dir/environments/base"
     ln -s environments/base "$version_dir/venv"
     "$version_dir/venv/bin/python" -m pip install --no-input -r "$source/requirements-runtime.txt"

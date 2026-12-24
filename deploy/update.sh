@@ -5,6 +5,7 @@ deploy_dir=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 # shellcheck source=deploy/common.sh
 source "$deploy_dir/common.sh"
 require_root
+python=$(deployment_python)
 
 old=$(readlink -f "$app_root/current")
 if [[ ! -x $old/venv/bin/tapo-bridge ]]; then
@@ -75,7 +76,7 @@ elif [[ $# == 2 && $2 =~ ^[0-9a-fA-F]{64}$ ]]; then
         exit 1
     fi
     mkdir "$scratch/source"
-    python3 - "$archive" "$scratch/source" <<'PY'
+    "$python" - "$archive" "$scratch/source" <<'PY'
 import sys
 import tarfile
 from pathlib import PurePosixPath
@@ -106,7 +107,7 @@ systemd-analyze verify "$version_dir/deploy/tapo-bridge.service"
 install -o "$service_user" -g "$service_user" -m 0600 /dev/null "$app_state/.maintenance"
 staged=1
 systemctl stop "$unit"
-python3 - "$app_state/bridge.sqlite3" "$scratch/database.partial" <<'PY'
+"$python" - "$app_state/bridge.sqlite3" "$scratch/database.partial" <<'PY'
 import sqlite3
 import sys
 from pathlib import Path
