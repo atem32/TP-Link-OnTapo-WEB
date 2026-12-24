@@ -114,6 +114,8 @@ export function cameraClient(ui) {
       slot.player = player;
       player.on(Hls.Events.ERROR, (_, data) => {
         if (data.fatal && slot.player === player) {
+          video.dataset.playbackError = data.details || "";
+          video.dataset.playbackReason = data.reason || data.error?.message || "";
           slot.reconnect = data.type === Hls.ErrorTypes.MEDIA_ERROR ? "live_browser" : "relay_failed";
         }
       });

@@ -38,7 +38,10 @@ jobs:
           node --input-type=module --check < tapo_bridge/static/client.js
           shellcheck -x deploy/*.sh
       - name: Run unit, integration and Chromium tests
-        run: python -m pytest -q
+        run: |
+          ffmpeg -version | head -n 1
+          command -v chromium || command -v google-chrome || true
+          python -m pytest -q
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

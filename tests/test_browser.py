@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import socket
@@ -152,16 +153,22 @@ def test_sections_forms_theme_language_and_mobile(browser_url):
         until = time.monotonic() + 25
         while video.evaluate("(element) => element.currentTime") <= 0.1 and time.monotonic() < until:
             page.wait_for_timeout(200)
-        assert video.evaluate("(element) => element.currentTime") > 0.1, {
-            "status": page.locator("[data-live-status]").inner_text(),
-            "player": video.evaluate("""(video) => ({
+        assert video.evaluate("(element) => element.currentTime") > 0.1, json.dumps(
+            {
+                "status": page.locator("[data-live-status]").inner_text(),
+                "player": video.evaluate("""(video) => ({
               error: video.error?.message, ready: video.readyState, state: video.networkState,
               src: video.currentSrc, nativeHls: video.canPlayType("application/vnd.apple.mpegurl"),
-              hls: Boolean(window.Hls), support: window.Hls?.isSupported()
+              hls: Boolean(window.Hls), support: window.Hls?.isSupported(),
+              avc: MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"'),
+              playbackError: video.dataset.playbackError, reason: video.dataset.playbackReason,
+              browser: navigator.userAgent
             })"""),
-            "requests": stream_requests[-25:],
-            "errors": errors + console_errors,
-        }
+                "requests": stream_requests[-25:],
+                "errors": errors + console_errors,
+            },
+            indent=2,
+        )
         page.get_by_role("button", name="Stop", exact=True).click()
         playwright.expect(page.get_by_text("Preview is stopped.")).to_be_visible()
         for label in ["History", "TP-Link account", "Settings", "System log"]:
