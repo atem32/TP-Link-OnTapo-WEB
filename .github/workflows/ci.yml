@@ -32,11 +32,12 @@ jobs:
           printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Check Python, frontend and deployment scripts
         run: |
-          ruff check tapo_bridge tests
-          ruff format --check tapo_bridge tests
+          ruff check tapo_bridge tests deploy/ontapo_update.py
+          ruff format --check tapo_bridge tests deploy/ontapo_update.py
           node --input-type=module --check < tapo_bridge/static/app.js
           node --input-type=module --check < tapo_bridge/static/i18n.js
           node --input-type=module --check < tapo_bridge/static/client.js
+          node --input-type=module --check < tapo_bridge/static/ontapo.js
           shellcheck -x deploy/*.sh
       - name: Run unit, integration and Chromium tests
         env:

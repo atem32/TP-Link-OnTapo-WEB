@@ -174,10 +174,44 @@ def test_sections_forms_theme_language_and_mobile(browser_url):
         for label in ["History", "TP-Link account", "Settings", "System log"]:
             page.locator("#nav").get_by_role("link", name=label, exact=True).click()
             playwright.expect(page.get_by_role("heading", name=label, exact=True).first).to_be_visible()
+        page.route(
+            "**/api/ontapo/releases?*",
+            lambda route: route.fulfill(
+                json={
+                    "releases": [
+                        {"version": "0.1.0", "prerelease": False, "eligible": True, "reason": None}
+                    ],
+                    "available": None,
+                    "checked": 1798100400,
+                }
+            ),
+        )
+        page.route(
+            "**/api/ontapo/notes?*",
+            lambda route: route.fulfill(
+                json={
+                    "version": "0.1.0",
+                    "eligible": True,
+                    "conflicts": [],
+                    "notes": "Release notes fixture",
+                    "description": None,
+                    "compare": None,
+                    "pypi": "https://pypi.org/project/ontapo/0.1.0/",
+                }
+            ),
+        )
+        page.locator("#nav").get_by_role("link", name="Settings", exact=True).click()
+        playwright.expect(page.get_by_role("heading", name="OnTapo library")).to_be_visible()
+        page.get_by_role("button", name="Check PyPI").click()
+        playwright.expect(page.get_by_label("Select a version")).to_have_value("0.1.0")
+        page.get_by_role("button", name="View changes").click()
+        playwright.expect(page.get_by_text("Release notes fixture")).to_be_visible()
         page.get_by_role("button", name="Dark", exact=True).click()
         playwright.expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         page.get_by_role("button", name="Русский").click()
-        playwright.expect(page.get_by_role("heading", name="Журнал", exact=True).first).to_be_visible()
+        playwright.expect(
+            page.get_by_role("heading", name="Библиотека OnTapo", exact=True)
+        ).to_be_visible()
         page.set_viewport_size({"width": 375, "height": 812})
         page.locator("#nav").get_by_role("link", name="Главная", exact=True).click()
         playwright.expect(page.get_by_role("heading", name="Главная", exact=True)).to_be_visible()

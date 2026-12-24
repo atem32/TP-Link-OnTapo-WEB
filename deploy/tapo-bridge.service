@@ -1,7 +1,7 @@
 [Unit]
 Description=Tapo Cloud Bridge
-After=network-online.target
-Wants=network-online.target
+After=network-online.target tapo-ontapo-recover.service
+Wants=network-online.target tapo-ontapo-recover.service
 
 [Service]
 Type=exec
@@ -10,7 +10,7 @@ Group=tapo-bridge
 Environment=TAPO_STATE=/var/lib/tapo-bridge
 EnvironmentFile=-/etc/tapo-bridge/bridge.env
 UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR
-ExecStart=/opt/tapo-bridge/current/venv/bin/tapo-bridge serve
+ExecStart=/opt/tapo-bridge/current/venv/bin/python -I -m tapo_bridge serve
 StateDirectory=tapo-bridge
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/tapo-bridge

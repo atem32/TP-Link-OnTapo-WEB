@@ -64,6 +64,8 @@ sudo systemctl restart tapo-bridge
 
 ### Update and rollback
 
+Use **Settings → OnTapo library** to browse PyPI releases and manage the library independently. When upgrading from 0.2.2, use the updater script extracted from the new release. [OnTapo updates and first upgrade](docs/ontapo-updates.md)
+
 Download `tapo-cloud-bridge-vX.Y.Z.tar.gz` and use the matching SHA-256 value in `SHA256SUMS` from the release.
 
 ```bash

@@ -1,6 +1,7 @@
 import json
 import logging
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -107,6 +108,20 @@ class DB:
 
     def camera(self, camera_id):
         return self.one("SELECT * FROM cameras WHERE id=?", (camera_id,))
+
+    def record_ontapo_environment(self, version):
+        previous = self.get("ontapo_environment")
+        current = [version, str(Path(sys.prefix).resolve())]
+        if current == previous:
+            return
+        with self.transaction():
+            self.conn.execute(
+                "INSERT OR REPLACE INTO config VALUES ('ontapo_environment', ?)",
+                (json.dumps(current),),
+            )
+            if previous is not None:
+                self.conn.execute("DELETE FROM camera_features")
+                self.conn.execute("INSERT OR REPLACE INTO config VALUES ('ontapo_resurvey', 'true')")
 
     def invalidate_features(self):
         with self.transaction():

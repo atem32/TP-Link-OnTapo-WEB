@@ -34,6 +34,7 @@ from .config import (
 from .db import CAMERA_VIEW, DB, JOB_VIEW, PAGE_SIZE
 from .errors import BridgeError
 from .media import Media
+from .ontapo_manager import InstallLibrary, OntapoManager, UpdatePolicy
 from .security import Admin, SecretFiles
 from .service import Service
 from .telegram import LOCAL_MAX, Telegram, local_address
@@ -144,6 +145,9 @@ def create_app(
             telegram = telegram_factory()
             service = Service(db, vault, cloud, telegram, Media(private_dir(state / "spool")))
             app.state.service = service
+            on_tapo = OntapoManager(db)
+            app.state.ontapo = on_tapo
+            db.record_ontapo_environment(on_tapo.installed)
             cameras = Cameras(service)
             viewing = Viewing(service, cameras)
             app.state.cameras = cameras
@@ -168,6 +172,9 @@ def create_app(
                         [
                             asyncio.create_task(cameras.run(), name="camera-monitor"),
                             asyncio.create_task(viewing.run(), name="viewing-cleanup"),
+                            asyncio.create_task(
+                                on_tapo.automatic(app.state.maintenance), name="ontapo-update-check"
+                            ),
                         ]
                     )
                     for task in service.tasks:
@@ -276,13 +283,17 @@ def create_app(
         return FileResponse(STATIC / "index.html")
 
     @app.get("/healthz")
-    async def health(service=Depends(get_service)):
+    async def health(request: Request, service=Depends(get_service)):
         healthy = service.media.available() and not any(task.done() for task in service.tasks)
         try:
             service.db.one("SELECT count(*) FROM sqlite_schema")
         except sqlite3.Error:
             healthy = False
-        return JSONResponse({"status": "ok" if healthy else "unavailable"}, 200 if healthy else 503)
+        return JSONResponse(
+            {"status": "ok" if healthy else "unavailable"},
+            200 if healthy else 503,
+            headers={"X-Tapo-OnTapo": request.app.state.ontapo.installed},
+        )
 
     @app.post("/api/login", dependencies=[Depends(verify_mutation)])
     async def login(body: Password, request: Request, response: Response, service=Depends(get_service)):
@@ -371,6 +382,29 @@ def create_app(
             service.db.conn.execute("UPDATE cameras SET revision=revision+1 WHERE id=?", (camera_id,))
         service.wake(camera=camera_id)
         return {"ok": True}
+
+    @app.get("/api/ontapo", dependencies=access)
+    async def ontapo_status(request: Request):
+        return request.app.state.ontapo.summary()
+
+    @app.get("/api/ontapo/releases", dependencies=access)
+    async def ontapo_releases(request: Request, refresh: bool = False):
+        return await request.app.state.ontapo.versions(force=refresh)
+
+    @app.get("/api/ontapo/notes", dependencies=access)
+    async def ontapo_notes(request: Request, version: Annotated[str, Field(max_length=64)]):
+        return await request.app.state.ontapo.notes(version)
+
+    @app.put("/api/ontapo/policy", dependencies=access)
+    async def ontapo_policy(request: Request, policy: UpdatePolicy):
+        request.app.state.ontapo.set_policy(policy)
+        return request.app.state.ontapo.summary()
+
+    @app.post("/api/ontapo/install", status_code=202, dependencies=access)
+    async def ontapo_install(request: Request, body: InstallLibrary):
+        result = await request.app.state.ontapo.enqueue(body.version)
+        request.app.state.service.db.event("INFO", "ontapo_update_requested")
+        return result
 
     @app.get("/api/settings", dependencies=access)
     async def get_settings(service=Depends(get_service)):

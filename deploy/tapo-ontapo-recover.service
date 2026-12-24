@@ -1,0 +1,18 @@
+[Unit]
+Description=Recover any interrupted OnTapo activation
+Before=tapo-bridge.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/tapo-bridge/current/deploy/ontapo_update.py recover
+RemainAfterExit=yes
+RuntimeDirectory=tapo-bridge-deploy
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/tapo-bridge /var/lib/tapo-bridge /var/lib/tapo-ontapo /run/tapo-bridge-deploy
+LimitCORE=0
+UMask=0077

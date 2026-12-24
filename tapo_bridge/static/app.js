@@ -1,3 +1,4 @@
+import {ontapoSettings} from "./ontapo.js";
 import {cameraClient} from "./client.js";
 import {words} from "./i18n.js";
 
@@ -195,7 +196,7 @@ async function settings() {
   const data = await api("settings");
   const settings = Object.entries(settingGroups).map(([group, fields]) => section(group, `<div class="fields">
     ${fields.map((key) => field(key, data[key], {type: "number", required: true, attrs: 'min="0" step="1"'})).join("")}</div>`)).join("");
-  return heading("settings") + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>`;
+  return heading("settings") + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>` + await ontapo.panel();
 }
 
 function filterField(values) {
@@ -255,6 +256,7 @@ async function logs() {
     paging(data), filterField(["INFO", "WARNING", "ERROR"]));
 }
 
+const ontapo = ontapoSettings({api, t, html, section, button, badge, dateTime, toast});
 const client = cameraClient({api, t, html, button, field, heading, section, badge, dateTime, bytes, toast, render});
 const renderers = {overview, cameras, live: client.live, archive: client.archive, control: client.control,
   telegram, cloud, settings, history, logs};
@@ -277,6 +279,7 @@ async function render() {
     if (id === renderId) {
       $("#view").innerHTML = content;
       client.mounted(page);
+      if (page === "settings") ontapo.mount();
     }
   } catch (error) {
     if (id === renderId) $("#view").innerHTML = heading(page, button("refresh", "refresh")) + empty(error.message);
@@ -285,6 +288,7 @@ async function render() {
 
 async function submit(kind, fields, id) {
   if (kind.startsWith("ui-")) return client.submit(kind, fields, id);
+  if (kind === "ontapo-policy") return ontapo.save(fields);
   if (kind === "admin") {
     await api("login", "POST", {password: fields.password});
     authenticated = true;
@@ -342,6 +346,7 @@ document.addEventListener("click", async (event) => {
   element.disabled = true;
   try {
     if (action.startsWith("ui-")) { await client.action(action, element); return; }
+    if (action.startsWith("ontapo-")) { await ontapo.action(action); return; }
     if (action === "language") {
       language = language === "ru" ? "en" : "ru";
       localStorage.setItem("tapo-language", language);
@@ -394,6 +399,7 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (ontapo.change(event)) return;
   if (event.target.id !== "filter") { client.change(event); return; }
   filter = event.target.value;
   before = "";

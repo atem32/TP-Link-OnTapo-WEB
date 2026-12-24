@@ -405,11 +405,26 @@ class Cameras:
         if alerts:
             self.service.work_wake.set()
 
+    async def resurvey(self):
+        if not self.db.get("ontapo_resurvey", False):
+            return
+        generation = self.cloud.generation
+        try:
+            await self.service.discover()
+            for row in self.db.all("SELECT id FROM cameras WHERE present=1 ORDER BY id"):
+                await self.profile(row["id"])
+        except BridgeError:
+            return
+        if self.cloud.generation == generation:
+            self.db.put("ontapo_resurvey", False)
+            self.db.event("INFO", "ontapo_camera_resurvey")
+
     async def run(self):
         while True:
             if self.cloud.usable and not (
                 self.service.maintenance and self.service.maintenance.exists()
             ):
+                await self.resurvey()
                 for camera in self.db.all("SELECT * FROM cameras ORDER BY id"):
                     await self.monitor(camera)
             await asyncio.sleep(20)

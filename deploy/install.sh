@@ -28,6 +28,7 @@ fi
 install -d -m 0755 "$app_root" "$app_root/releases"
 install -d -o "$service_user" -g "$service_user" -m 0700 "$app_state"
 install -d -m 0750 /etc/tapo-bridge
+prepare_ontapo_account
 if [[ ! -e $environment_file ]]; then
     printf '%s\n' 'TAPO_BIND=127.0.0.1' 'TAPO_PORT=8080' >"$environment_file"
 fi
@@ -37,7 +38,7 @@ installed=0
 cleanup() {
     local status=$?
     if (( status != 0 && installed == 0 )); then
-        systemctl disable --now "$unit" >/dev/null 2>&1 || true
+        systemctl disable --now "$unit" tapo-ontapo-update.socket >/dev/null 2>&1 || true
         if [[ $(readlink "$app_root/current" || true) == "$version_dir" ]]; then
             rm -f "$app_root/current"
         fi
@@ -54,6 +55,7 @@ if [[ ! -f $app_state/secrets/admin.json ]]; then
 fi
 switch "$version_dir" current
 apply_unit "$version_dir/deploy/tapo-bridge.service"
+apply_ontapo_units "$version_dir"
 systemctl enable --now "$unit"
 health
 installed=1

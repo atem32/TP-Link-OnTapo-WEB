@@ -1,0 +1,16 @@
+[Unit]
+Description=Restricted OnTapo update requests
+Requires=tapo-ontapo-recover.service
+After=tapo-ontapo-recover.service
+
+[Socket]
+ListenStream=/run/tapo-ontapo-update.sock
+SocketUser=root
+SocketGroup=tapo-bridge
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

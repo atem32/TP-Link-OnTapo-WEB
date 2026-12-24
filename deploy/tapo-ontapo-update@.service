@@ -1,0 +1,20 @@
+[Unit]
+Description=Stage and activate an official OnTapo release
+After=tapo-ontapo-recover.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /opt/tapo-bridge/current/deploy/ontapo_update.py socket
+ExecStopPost=/usr/bin/python3 -I /opt/tapo-bridge/current/deploy/ontapo_update.py recover-live
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=480
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/opt/tapo-bridge /var/lib/tapo-bridge /var/lib/tapo-ontapo /run/tapo-bridge-deploy
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+UMask=0077

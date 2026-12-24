@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.3.0
+
+- Manage OnTapo from System Settings, with the PyPI catalog, version notes, manual selection, update policies and installation history.
+- Stage verified wheels in a separate environment, check dependencies and API compatibility, and roll back failed systemd activations.
+- Preserve the chosen OnTapo version and application data across Bridge releases. Refresh camera capabilities after an environment switch.
+
 ## 0.2.2
 
 - Run media and browser release checks on the target Debian 13 platform, using its packaged FFmpeg and Chromium.

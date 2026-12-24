@@ -11,6 +11,11 @@ if [[ ! -x $old/venv/bin/tapo-bridge ]]; then
     echo 'Install Tapo Cloud Bridge before updating.' >&2
     exit 1
 fi
+if [[ -e /var/lib/tapo-ontapo/transaction.json ]]; then
+    echo 'Recover the interrupted OnTapo activation before updating the application.' >&2
+    exit 1
+fi
+prepare_ontapo_account
 backup_dir=/var/backups/tapo-bridge
 install -d -m 0700 "$backup_dir"
 scratch=$(mktemp -d)
@@ -39,6 +44,7 @@ cleanup() {
             echo "Could not restore the systemd unit. Recovery files are in $scratch." >&2
             exit 1
         fi
+        apply_ontapo_units "$old"
         rm -f "$app_state/.maintenance"
         systemctl start "$unit" || echo 'Restart of the previous release failed.' >&2
     fi
@@ -58,6 +64,7 @@ if [[ ${1:-} == --rollback && $# == 1 ]]; then
         echo 'No previous release is available.' >&2
         exit 1
     fi
+    preserve_ontapo "$version_dir"
 elif [[ $# == 2 && $2 =~ ^[0-9a-fA-F]{64}$ ]]; then
     archive="$scratch/release.tar.gz"
     cp -- "$1" "$archive"
@@ -132,6 +139,7 @@ install -m 0600 "$scratch/database.sqlite3" "$snapshot.next"
 mv -Tf "$snapshot.next" "$snapshot"
 switch "$version_dir" current
 apply_unit "$version_dir/deploy/tapo-bridge.service"
+apply_ontapo_units "$version_dir"
 systemctl start "$unit"
 health
 switch "$old" previous
