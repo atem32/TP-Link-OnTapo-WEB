@@ -8,6 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -17,14 +18,26 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, SecretStr
 
+from .cameras import Cameras
+from .client_api import create_client_router
 from .cloud import Cloud
-from .config import CameraConfig, Input, Settings, TelegramConfig, private_dir
+from .config import (
+    MIB,
+    TELEGRAM_MAX_BYTES,
+    CameraConfig,
+    Input,
+    Settings,
+    TelegramAPI,
+    TelegramConfig,
+    private_dir,
+)
 from .db import CAMERA_VIEW, DB, JOB_VIEW, PAGE_SIZE
 from .errors import BridgeError
 from .media import Media
 from .security import Admin, SecretFiles
 from .service import Service
-from .telegram import Telegram
+from .telegram import LOCAL_MAX, Telegram, local_address
+from .viewing import Viewing
 
 STATIC = Path(__file__).with_name("static")
 COOKIE = "tapo_admin"
@@ -131,6 +144,10 @@ def create_app(
             telegram = telegram_factory()
             service = Service(db, vault, cloud, telegram, Media(private_dir(state / "spool")))
             app.state.service = service
+            cameras = Cameras(service)
+            viewing = Viewing(service, cameras)
+            app.state.cameras = cameras
+            app.state.viewing = viewing
             app.state.admin = admin
             app.state.admin_lock = asyncio.Lock()
             app.state.test_after = 0
@@ -145,6 +162,14 @@ def create_app(
             try:
                 if start_workers:
                     service.start()
+                    if not app.state.maintenance.exists():
+                        viewing.reset_files()
+                    service.tasks.extend(
+                        [
+                            asyncio.create_task(cameras.run(), name="camera-monitor"),
+                            asyncio.create_task(viewing.run(), name="viewing-cleanup"),
+                        ]
+                    )
                     for task in service.tasks:
                         task.add_done_callback(check_worker)
                 else:
@@ -152,6 +177,7 @@ def create_app(
                 yield
             finally:
                 await service.stop()
+                await viewing.close()
                 await cloud.close()
                 await telegram.close()
                 db.close()
@@ -184,7 +210,7 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; object-src 'none'; script-src 'self'; style-src 'self'; "
-            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; media-src 'self' blob:"
         )
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -243,6 +269,7 @@ def create_app(
             verify_mutation(request)
 
     access = [Depends(authorize)]
+    app.include_router(create_client_router(access))
 
     @app.get("/", include_in_schema=False)
     async def index():
@@ -389,7 +416,121 @@ def create_app(
             if language == "ru"
             else "Tapo Cloud Bridge · Connection test"
         )
-        await service.telegram.test(token, route["chat_id"], route.get("topic_id"), text)
+        config = service.api_config()
+        if config["paused"] or service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        async with service.telegram_lock:
+            await service.telegram.test(
+                token, route["chat_id"], route.get("topic_id"), text, base=service.telegram_base(config)
+            )
+        service.db.event("INFO", "telegram_test_sent")
+        return {"ok": True}
+
+    @app.get("/api/telegram/api", dependencies=access)
+    async def telegram_api(service=Depends(get_service)):
+        return service.api_config()
+
+    @app.put("/api/telegram/api", dependencies=access)
+    async def save_telegram_api(body: TelegramAPI, service=Depends(get_service)):
+        previous = service.api_config()
+        address = local_address(body.address) if body.mode == "local" else ""
+        maximum = LOCAL_MAX if body.mode == "local" else TELEGRAM_MAX_BYTES
+        if body.max_bytes > maximum:
+            raise BridgeError("telegram_api_limit")
+        if service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        changed = (body.mode, address) != (previous["mode"], previous["address"])
+        if (changed or previous["paused"]) and not body.confirmed:
+            raise BridgeError("telegram_switch_confirmation")
+        async with service.telegram_lock:
+            data = {"mode": body.mode, "address": address, "max_bytes": body.max_bytes, "paused": False}
+            service.db.put("telegram_api", data)
+            if body.mode == "public":
+                legacy_settings = service.db.settings().model_copy(
+                    update={"telegram_bytes": body.max_bytes}
+                )
+                service.db.put("settings", legacy_settings.model_dump())
+            service.work_wake.set()
+            return data
+
+    @app.post("/api/telegram/server", dependencies=access)
+    async def telegram_server(body: TelegramAPI, service=Depends(get_service)):
+        address = (
+            local_address(body.address)
+            if body.mode == "local"
+            else service.telegram_base({"mode": "public"})
+        )
+        return {"status": await service.telegram.probe(address)}
+
+    @app.post("/api/telegram/me", dependencies=access)
+    async def telegram_me(service=Depends(get_service)):
+        token = service.vault.read("telegram")
+        if not token:
+            raise BridgeError("telegram_not_configured")
+        config = service.api_config()
+        if config["paused"] or service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        async with service.telegram_lock:
+            return await service.telegram.identify(token, service.telegram_base(config))
+
+    @app.post("/api/telegram/logout-api", dependencies=access)
+    async def telegram_logout_api(body: TelegramAPI, service=Depends(get_service)):
+        token = service.vault.read("telegram")
+        if not token:
+            raise BridgeError("telegram_not_configured")
+        if not body.confirmed:
+            raise BridgeError("telegram_switch_confirmation")
+        if service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        async with service.telegram_lock:
+            config = service.api_config()
+            service.db.put("telegram_api", {**config, "paused": True})
+            await service.telegram.logout(token, service.telegram_base(config))
+            service.db.event("INFO", "telegram_api_logged_out")
+        return {"ok": True}
+
+    @app.post("/api/telegram/test-video", dependencies=access)
+    async def telegram_test_video(service=Depends(get_service)):
+        route = service.db.get("telegram_route", {})
+        token = service.vault.read("telegram")
+        if not token or not route.get("chat_id"):
+            raise BridgeError("telegram_not_configured")
+        config = service.api_config()
+        if config["paused"] or service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        if service.media.disk_lock.locked():
+            raise BridgeError("viewing_busy")
+        async with service.telegram_lock, service.media.disk_lock:
+            if service.media.budget(service.db.settings()) < 2 * MIB:
+                raise BridgeError("disk_limit")
+            with TemporaryDirectory(prefix="asset-test-", dir=service.media.path) as directory:
+                video = Path(directory) / "test.mp4"
+                await service.media.ffmpeg(
+                    MIB,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=15",
+                    "-t",
+                    "2",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    "-movflags",
+                    "+faststart",
+                    video,
+                    deadline=25,
+                )
+                await service.telegram.upload(
+                    token,
+                    route["chat_id"],
+                    route.get("topic_id"),
+                    video,
+                    "Tapo Cloud Bridge · Test video",
+                    base=service.telegram_base(config),
+                )
         service.db.event("INFO", "telegram_test_sent")
         return {"ok": True}
 

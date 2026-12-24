@@ -1,0 +1,284 @@
+import time
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as wall_time
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import Field, model_validator
+
+from .config import Input
+from .errors import BridgeError
+from .viewing import ASSET_TTL, FILE_NAME, LIVE_LEASE
+
+Resolution = Literal["HD", "VGA"]
+Token = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
+class Move(Input):
+    x: int = Field(0, ge=-150, le=150)
+    y: int = Field(0, ge=-150, le=150)
+
+    @model_validator(mode="after")
+    def check_movement(self):
+        if not (self.x or self.y):
+            raise ValueError("zero_step")
+        return self
+
+
+class Preset(Input):
+    preset: str = Field(min_length=1, max_length=80)
+
+
+class Monitoring(Input):
+    connection: bool = False
+    storage: bool = False
+
+
+class LiveInput(Input):
+    resolution: Resolution = "HD"
+
+
+class Lease(Input):
+    lease: Token
+
+
+class Capture(LiveInput):
+    seconds: int = Field(10, ge=5, le=30)
+
+
+class ArchiveClip(Input):
+    day: date
+    start: int = Field(ge=0, le=253402300799)
+    end: int | None = Field(None, ge=0, le=253402300799)
+
+
+def create_client_router(access):
+    router = APIRouter(prefix="/api", dependencies=access)
+
+    def objects(request):
+        return request.app.state.cameras, request.app.state.viewing, request.app.state.service
+
+    @router.get("/cameras/{camera_id}/profile")
+    async def profile(camera_id: int, request: Request):
+        cameras, _, _ = objects(request)
+        return await cameras.profile(camera_id)
+
+    @router.post("/cameras/{camera_id}/profile")
+    async def refresh(camera_id: int, request: Request):
+        cameras, _, _ = objects(request)
+        return await cameras.profile(camera_id, force=True)
+
+    @router.post("/cameras/{camera_id}/ptz")
+    async def move(camera_id: int, body: Move, request: Request):
+        cameras, _, _ = objects(request)
+        await cameras.command(camera_id, "ptz", x=body.x, y=body.y)
+        return {"ok": True}
+
+    @router.post("/cameras/{camera_id}/preset")
+    async def preset(camera_id: int, body: Preset, request: Request):
+        cameras, _, _ = objects(request)
+        await cameras.command(camera_id, "recall", preset=body.preset)
+        return {"ok": True}
+
+    @router.get("/cameras/{camera_id}/monitor")
+    async def monitor(camera_id: int, request: Request):
+        _, _, service = objects(request)
+        if not service.db.camera(camera_id):
+            raise HTTPException(404, "not_found")
+        return Monitoring.model_validate(service.db.get(f"monitor:{camera_id}", {}))
+
+    @router.put("/cameras/{camera_id}/monitor")
+    async def set_monitor(camera_id: int, body: Monitoring, request: Request):
+        cameras, _, service = objects(request)
+        if not service.db.camera(camera_id):
+            raise HTTPException(404, "not_found")
+        service.db.put(f"monitor:{camera_id}", body.model_dump())
+        cameras.monitor_after.pop(camera_id, None)
+        return body
+
+    @router.get("/archive/{camera_id}/dates")
+    async def dates(camera_id: int, first: date, last: date, request: Request):
+        cameras, _, _ = objects(request)
+        if first > last or (last - first).days >= 62:
+            raise HTTPException(422, "archive_range")
+        camera = cameras.camera(camera_id)
+        keys = await cameras.dates(camera, first.strftime("%Y%m%d"), last.strftime("%Y%m%d"))
+        result = set()
+        for value in keys:
+            try:
+                day = datetime.strptime(value, "%Y%m%d").date()
+            except (TypeError, ValueError):
+                continue
+            if first <= day <= last:
+                result.add(day.isoformat())
+        return sorted(result)
+
+    @router.get("/archive/{camera_id}/clips")
+    async def archive_day(
+        camera_id: int,
+        day: date,
+        request: Request,
+        kind: Literal["all", "continuous", "events"] = "all",
+    ):
+        cameras, _, service = objects(request)
+        if day == date.max:
+            raise HTTPException(422, "archive_range")
+        camera = cameras.camera(camera_id)
+        clips = await cameras.day(camera, day.isoformat())
+        settled = time.time() - service.db.settings().settle_seconds
+        approximate = False
+        if camera["timezone"]:
+            zone = ZoneInfo(camera["timezone"])
+        else:
+            try:
+                zone = (await service.cloud.camera_time(camera)).tzinfo
+            except BridgeError:
+                zone, approximate = UTC, True
+        midnight = datetime.combine(day, wall_time.min, zone)
+        tomorrow = datetime.combine(day + timedelta(days=1), wall_time.min, zone)
+        return {
+            "midnight": int(midnight.timestamp()),
+            "next_midnight": int(tomorrow.timestamp()),
+            "offset": int(midnight.utcoffset().total_seconds()),
+            "approximate": approximate,
+            "clips": [
+                {
+                    "start": int(clip.start.timestamp()),
+                    "end": int(clip.end.timestamp()),
+                    "video_type": clip.video_type,
+                    "settled": clip.end.timestamp() <= settled,
+                }
+                for clip in clips
+                if kind == "all" or clip.video_type == (1 if kind == "continuous" else 2)
+            ],
+        }
+
+    async def find_clip(camera, body, cameras, service):
+        if body.day > date.today() + timedelta(days=2):
+            raise HTTPException(422, "archive_range")
+        clips = await cameras.day(camera, body.day.isoformat())
+        selected = next(
+            (clip for clip in reversed(clips) if int(clip.start.timestamp()) == body.start), None
+        )
+        if not selected or (body.end is not None and int(selected.end.timestamp()) != body.end):
+            raise BridgeError("archive_clip_changed")
+        if selected.end.timestamp() > time.time() - service.db.settings().settle_seconds:
+            raise BridgeError("archive_clip_growing")
+        return selected
+
+    @router.post("/archive/{camera_id}/prepare", status_code=202)
+    async def prepare(camera_id: int, body: ArchiveClip, request: Request):
+        cameras, viewing, service = objects(request)
+        camera = cameras.camera(camera_id)
+        clip = await find_clip(camera, body, cameras, service)
+        item = viewing.asset(camera, "archive", clip=clip)
+        return {"id": item.id, "status": item.status}
+
+    @router.post("/archive/{camera_id}/send", status_code=202)
+    async def archive_send(camera_id: int, body: ArchiveClip, request: Request):
+        cameras, _, service = objects(request)
+        camera = cameras.camera(camera_id)
+        clip = await find_clip(camera, body, cameras, service)
+        job = service.db.manual_job(
+            camera_id,
+            int(clip.start.timestamp()),
+            int(clip.end.timestamp()),
+            clip.video_type,
+            int(time.time()),
+        )
+        if job is None:
+            raise HTTPException(409, "archive_already_delivered")
+        service.work_wake.set()
+        return job
+
+    @router.post("/live/{camera_id}", status_code=202)
+    async def start_live(camera_id: int, body: LiveInput, request: Request):
+        cameras, viewing, _ = objects(request)
+        await viewing.sweep()
+        item, lease = viewing.start_live(cameras.camera(camera_id), body.resolution)
+        return {"id": item.id, "lease": lease, **viewing.live_status(item)}
+
+    @router.post("/live/view/{key}/keep")
+    async def live_keep(key: Token, body: Lease, request: Request):
+        _, viewing, _ = objects(request)
+        item = viewing.live.get(key)
+        if not item or not viewing.valid(item) or item.viewers.get(body.lease, 0) <= time.monotonic():
+            raise HTTPException(404, "view_expired")
+        item.viewers[body.lease] = time.monotonic() + LIVE_LEASE
+        return viewing.live_status(item)
+
+    @router.post("/live/view/{key}/stop")
+    async def live_stop(key: Token, body: Lease, request: Request):
+        _, viewing, _ = objects(request)
+        item = viewing.live.get(key)
+        if item and body.lease in item.viewers:
+            item.viewers.pop(body.lease)
+            if not item.viewers:
+                await viewing.remove_live(item)
+        return {"ok": True}
+
+    @router.get("/live/view/{key}/{filename}")
+    async def live_file(key: Token, filename: str, request: Request):
+        _, viewing, _ = objects(request)
+        item = viewing.live.get(key)
+        if not item or not viewing.valid(item) or not FILE_NAME.fullmatch(filename):
+            raise HTTPException(404, "view_expired")
+        path = item.path / filename
+        if not path.is_file():
+            raise HTTPException(404, "view_expired")
+        return FileResponse(
+            path,
+            media_type="application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/mp2t",
+        )
+
+    @router.post("/live/{camera_id}/snapshot", status_code=202)
+    async def snapshot(camera_id: int, request: Request):
+        cameras, viewing, _ = objects(request)
+        item = viewing.asset(cameras.camera(camera_id), "snapshot")
+        return {"id": item.id, "status": item.status}
+
+    @router.post("/live/{camera_id}/capture", status_code=202)
+    async def capture(camera_id: int, body: Capture, request: Request):
+        cameras, viewing, _ = objects(request)
+        item = viewing.asset(
+            cameras.camera(camera_id), "capture", seconds=body.seconds, resolution=body.resolution
+        )
+        return {"id": item.id, "status": item.status}
+
+    @router.get("/viewing/assets/{key}")
+    async def asset_status(key: Token, request: Request):
+        _, viewing, _ = objects(request)
+        item = viewing.assets.get(key)
+        if not item or not viewing.valid(item):
+            raise HTTPException(404, "view_expired")
+        return {"status": item.status, "error": item.error, "kind": item.key[0]}
+
+    @router.delete("/viewing/assets/{key}")
+    async def asset_cancel(key: Token, request: Request):
+        _, viewing, _ = objects(request)
+        item = viewing.assets.get(key)
+        if item and item.status != "ready":
+            await viewing.remove_asset(item)
+        return {"ok": True}
+
+    @router.get("/viewing/assets/{key}/file")
+    async def asset_file(key: Token, request: Request, download: bool = False):
+        _, viewing, _ = objects(request)
+        item = viewing.assets.get(key)
+        if not item or not viewing.valid(item) or item.status != "ready" or not item.file:
+            raise HTTPException(404, "view_expired")
+        path = item.path / item.file
+        if not path.is_file():
+            raise HTTPException(404, "view_expired")
+        item.expires = time.monotonic() + ASSET_TTL
+        photo = item.file.endswith(".jpg")
+        return FileResponse(
+            path,
+            media_type="image/jpeg" if photo else "video/mp4",
+            filename="snapshot.jpg" if photo else "recording.mp4",
+            content_disposition_type="attachment" if download else "inline",
+        )
+
+    return router

@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .errors import BridgeError
+from .telegram import PUBLIC
 
 
 def backoff(attempt, settings, minimum=0):
@@ -31,6 +32,7 @@ class Service:
         self.discovery_attempts = 0
         self.discovery_lock = asyncio.Lock()
         self.telegram_after = db.get("telegram_after", 0)
+        self.telegram_lock = asyncio.Lock()
         self.next_cleanup = 0
         self.maintenance = None
 
@@ -213,15 +215,80 @@ class Service:
             return "failed", attempts, 0
         return "retry", attempts, int(self.clock() + backoff(attempts, settings, exc.retry_after)) + 1
 
+    def api_config(self):
+        stored = self.db.get("telegram_api", {})
+        mode = stored.get("mode", "public")
+        return {
+            "mode": mode,
+            "address": stored.get("address", ""),
+            "max_bytes": stored.get("max_bytes", min(50_000_000, self.db.settings().telegram_bytes)),
+            "paused": stored.get("paused", False),
+        }
+
+    @staticmethod
+    def telegram_base(config):
+        return config["address"] if config["mode"] == "local" else PUBLIC
+
+    async def send_alert(self, token, route, base):
+        alert = self.db.one(
+            """SELECT a.*,coalesce(nullif(c.label,''),c.name) AS name,c.chat_id,c.topic_id
+               FROM camera_alerts a JOIN cameras c ON c.id=a.camera_id
+               WHERE a.state='pending' AND a.next_at<=? AND coalesce(c.chat_id,?) IS NOT NULL
+               ORDER BY a.id LIMIT 1""",
+            (int(self.clock()), route.get("chat_id")),
+        )
+        if not alert:
+            return False
+        chat = alert["chat_id"] or route["chat_id"]
+        topic = alert["topic_id"] if alert["chat_id"] else route.get("topic_id")
+        messages = {
+            "camera_online_alert": "Камера снова доступна / Camera reachable again",
+            "camera_offline_alert": "Камера недоступна / Camera unavailable",
+            "camera_sd_alert": "Неисправность microSD / microSD fault",
+        }
+        with self.db.transaction():
+            self.db.conn.execute("UPDATE camera_alerts SET state='sending' WHERE id=?", (alert["id"],))
+        try:
+            await self.telegram.test(
+                token, chat, topic, f"{alert['name']} · {messages[alert['code']]}", base=base
+            )
+        except BridgeError as exc:
+            state = "uncertain" if exc.uncertain else "failed" if exc.permanent else "pending"
+            attempts = alert["attempts"] + 1
+            due = int(self.clock() + backoff(attempts, self.db.settings(), exc.retry_after)) + 1
+            if exc.code == "telegram_rate_limit":
+                self.telegram_after = max(self.telegram_after, due)
+                self.db.put("telegram_after", self.telegram_after)
+            self.db.event("WARNING", exc.code, alert["camera_id"])
+        else:
+            state, attempts, due = "sent", alert["attempts"], 0
+            self.db.event("INFO", "camera_alert_sent", alert["camera_id"])
+        with self.db.transaction():
+            self.db.conn.execute(
+                "UPDATE camera_alerts SET state=?,attempts=?,next_at=? WHERE id=?",
+                (state, attempts, due, alert["id"]),
+            )
+        return True
+
     async def work_once(self):
         token = self.vault.read("telegram")
-        if not token or self.clock() < self.telegram_after:
+        config = self.api_config()
+        if (
+            not token
+            or config["paused"]
+            or self.clock() < self.telegram_after
+            or self.telegram_lock.locked()
+        ):
             return False
         route = self.db.get("telegram_route", {})
+        base = self.telegram_base(config)
+        async with self.telegram_lock:
+            if await self.send_alert(token, route, base):
+                return True
         job = self.db.next_job(int(self.clock()), route.get("chat_id"), self.cloud.usable)
         if not job:
             return False
-        settings = self.db.settings()
+        settings = self.db.settings().model_copy(update={"telegram_bytes": config["max_bytes"]})
         parts = self.db.parts(job["id"])
         if not parts:
             self.db.update_job(job["id"], "preparing")
@@ -263,7 +330,8 @@ class Service:
             caption += f" · {part['number']}/{len(parts)}"
         self.db.intent(job["id"], part["number"], chat, topic)
         try:
-            message_id = await self.telegram.upload(token, chat, topic, path, caption)
+            async with self.telegram_lock:
+                message_id = await self.telegram.upload(token, chat, topic, path, caption, base=base)
         except BridgeError as exc:
             if exc.uncertain:
                 self.db.update_job(job["id"], "uncertain", error=exc.code)

@@ -1,0 +1,29 @@
+[Unit]
+Description=Official Telegram Bot API Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=telegram-bot-api
+Group=telegram-bot-api
+EnvironmentFile=/etc/telegram-bot-api/credentials
+ExecStart=/opt/telegram-bot-api/telegram-bot-api --local --http-ip-address=127.0.0.1 --http-port=8081 --dir=/var/lib/telegram-bot-api --verbosity=0 --memory-verbosity=0
+StateDirectory=telegram-bot-api
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/telegram-bot-api
+UMask=0077
+Restart=on-failure
+RestartSec=8
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

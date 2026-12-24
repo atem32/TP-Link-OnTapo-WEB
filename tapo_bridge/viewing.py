@@ -1,0 +1,407 @@
+import asyncio
+import os
+import re
+import secrets
+import shutil
+import sys
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .cameras import capability_error
+from .config import MIB, private_dir
+from .errors import BridgeError
+
+LIVE_SECONDS = 240
+LIVE_LEASE = 28
+ASSET_TTL = 900
+FILE_NAME = re.compile(r"(?:index\.m3u8|segment-[0-9]{6}\.ts)")
+LIVE_MAX = 3
+ASSET_MAX = 3
+
+
+@dataclass
+class Asset:
+    id: str
+    camera: int
+    generation: int
+    key: tuple
+    path: Path
+    expires: float
+    task: asyncio.Task | None = None
+    status: str = "preparing"
+    error: str | None = None
+    file: str | None = None
+
+
+@dataclass
+class Live:
+    id: str
+    camera: int
+    generation: int
+    resolution: str
+    path: Path
+    viewers: dict = field(default_factory=dict)
+    task: asyncio.Task | None = None
+    error: str | None = None
+    audio: bool = False
+
+
+class Viewing:
+    def __init__(self, service, cameras):
+        self.service = service
+        self.media = service.media
+        self.cloud = service.cloud
+        self.cameras = cameras
+        self.assets = {}
+        self.live = {}
+        self.initialized = False
+
+    def reset_files(self):
+        active = {item.path for item in [*self.assets.values(), *self.live.values()]}
+        for path in self.media.path.iterdir():
+            if path.name.startswith(("view-", "asset-")) and path not in active:
+                shutil.rmtree(path, ignore_errors=True)
+        self.initialized = True
+
+    def valid(self, item):
+        camera = self.service.db.camera(item.camera)
+        return bool(
+            camera
+            and camera["present"]
+            and item.generation == self.cloud.generation
+            and self.cloud.usable
+        )
+
+    async def close(self):
+        items = [*self.assets.values(), *self.live.values()]
+        for item in items:
+            item.task.cancel()
+        await asyncio.gather(*(item.task for item in items), return_exceptions=True)
+        for item in items:
+            shutil.rmtree(item.path, ignore_errors=True)
+        self.assets.clear()
+        self.live.clear()
+
+    async def sweep(self):
+        now = time.monotonic()
+        for item in list(self.assets.values()):
+            if item.expires <= now or not self.valid(item):
+                await self.remove_asset(item)
+        for item in list(self.live.values()):
+            item.viewers = {lease: expires for lease, expires in item.viewers.items() if expires > now}
+            if not item.viewers or not self.valid(item):
+                await self.remove_live(item)
+
+    async def run(self):
+        while True:
+            if not self.initialized and not (
+                self.service.maintenance and self.service.maintenance.exists()
+            ):
+                self.reset_files()
+            await self.sweep()
+            await asyncio.sleep(4)
+
+    def asset(self, camera, kind, *, clip=None, seconds=10, resolution="HD"):
+        selection = (kind, clip.start, clip.end) if clip else (kind, secrets.token_hex(4))
+        for item in self.assets.values():
+            if (
+                item.camera == camera["id"]
+                and item.key == selection
+                and item.status != "failed"
+                and self.valid(item)
+            ):
+                item.expires = time.monotonic() + ASSET_TTL
+                return item
+        if (
+            sum(item.status == "preparing" for item in self.assets.values()) >= ASSET_MAX
+            or len(self.assets) >= 24
+        ):
+            raise BridgeError("viewing_busy")
+        key = secrets.token_hex(16)
+        stage = private_dir(self.media.path / f"asset-{key}")
+        item = Asset(
+            key, camera["id"], self.cloud.generation, selection, stage, time.monotonic() + ASSET_TTL
+        )
+        self.assets[key] = item
+        item.task = asyncio.create_task(
+            self.prepare_asset(item, camera, kind, clip, seconds, resolution)
+        )
+        return item
+
+    async def prepare_asset(self, item, camera, kind, clip, seconds, resolution):
+        settings = self.service.db.settings()
+        try:
+            async with self.media.disk_lock:
+                if not self.valid(item):
+                    raise BridgeError("account_changed")
+                if kind == "snapshot":
+                    limit = min(32 * MIB, self.media.budget(settings))
+                    if limit < 8 * MIB:
+                        raise BridgeError("disk_limit")
+                    await self.cloud.preview(
+                        camera,
+                        item.path / "snapshot.jpg",
+                        seconds=4,
+                        resolution="HD",
+                        limit=limit,
+                        snapshot=True,
+                    )
+                    item.file = "snapshot.jpg"
+                else:
+                    if kind == "archive":
+                        job = {
+                            **camera,
+                            "start": int(clip.start.timestamp()),
+                            "end": int(clip.end.timestamp()),
+                            "video_type": clip.video_type,
+                        }
+
+                        async def produce(path, limit):
+                            await self.cloud.download(job, path, limit)
+
+                        expected = job["end"] - job["start"]
+                    else:
+
+                        async def produce(path, limit):
+                            await self.cloud.preview(
+                                camera, path, seconds=seconds, resolution=resolution, limit=limit
+                            )
+
+                        expected = None
+                    path, _ = await self.media.materialize(
+                        item.path,
+                        produce,
+                        settings,
+                        expected=expected,
+                        compatible=True,
+                        source_limit=96 * MIB if kind == "capture" else None,
+                    )
+                    item.file = path.name
+            item.status = "ready"
+            item.expires = time.monotonic() + ASSET_TTL
+        except (BridgeError, OSError) as exc:
+            item.status = "failed"
+            item.error = exc.code if isinstance(exc, BridgeError) else "media_failed"
+            self.service.db.event("WARNING", item.error, item.camera)
+        finally:
+            if item.status != "ready":
+                shutil.rmtree(item.path, ignore_errors=True)
+
+    async def remove_asset(self, item):
+        self.assets.pop(item.id, None)
+        item.task.cancel()
+        await asyncio.gather(item.task, return_exceptions=True)
+        shutil.rmtree(item.path, ignore_errors=True)
+
+    def start_live(self, camera, resolution):
+        item = next(
+            (
+                view
+                for view in self.live.values()
+                if view.camera == camera["id"] and self.valid(view) and not view.task.done()
+            ),
+            None,
+        )
+        if item and item.resolution != resolution:
+            raise BridgeError("live_profile_busy")
+        if not item:
+            if len(self.live) >= LIVE_MAX:
+                raise BridgeError("viewing_busy")
+            key = secrets.token_hex(16)
+            item = Live(
+                key,
+                camera["id"],
+                self.cloud.generation,
+                resolution,
+                private_dir(self.media.path / f"view-{key}"),
+            )
+            self.live[key] = item
+            item.task = asyncio.create_task(self.run_live(item, camera))
+        lease = secrets.token_hex(16)
+        item.viewers[lease] = time.monotonic() + LIVE_LEASE
+        return item, lease
+
+    async def remove_live(self, item):
+        self.live.pop(item.id, None)
+        item.task.cancel()
+        await asyncio.gather(item.task, return_exceptions=True)
+        shutil.rmtree(item.path, ignore_errors=True)
+
+    def live_status(self, item):
+        if item.error:
+            return {"status": "failed", "error": item.error, "audio": item.audio}
+        if item.task.done():
+            return {"status": "expired", "audio": item.audio}
+        return {
+            "status": "ready" if (item.path / "index.m3u8").is_file() else "preparing",
+            "audio": item.audio,
+        }
+
+    async def run_live(self, item, camera):
+        settings = self.service.db.settings()
+        sample = item.path / "probe.ts"
+        pcm = item.path / "probe.g711"
+        try:
+            live_budget = min(32 * MIB, self.media.budget(settings) // 12)
+            if live_budget < 8 * MIB:
+                raise BridgeError("disk_limit")
+            await self.cloud.preview(
+                camera, sample, seconds=4, resolution=item.resolution, limit=min(live_budget, 16 * MIB)
+            )
+            video, _, audio = await self.media.probe(sample)
+            encoding = "none" if audio else await self.media.audio_layout(sample, pcm, settings)
+            sample.unlink()
+            pcm.unlink(missing_ok=True)
+            item.audio = bool(audio or encoding != "none")
+            self.cameras.record(item.camera, "live", {"state": "working", "at": int(time.time())})
+            await self.live_pipeline(item, camera, video, audio, encoding, min(live_budget, 12 * MIB))
+        except (BridgeError, OSError) as exc:
+            item.error = exc.code if isinstance(exc, BridgeError) else "media_failed"
+            if self.valid(item):
+                self.cameras.record(item.camera, "live", capability_error(BridgeError(item.error)))
+                self.service.db.event("WARNING", item.error, item.camera)
+
+    async def live_pipeline(self, item, camera, video, audio, encoding, file_limit):
+        source = item.path / "stream.pipe"
+        os.mkfifo(source, mode=0o600)
+        descriptors = []
+        children = []
+        tasks = []
+        try:
+            inputs = ["-f", "mpegts", "-i", str(source)]
+            mapper = ["-map", "0:a:0?"]
+            read_fds = ()
+            if encoding != "none":
+                kind, rate = encoding.split()
+                video_read, video_write = os.pipe()
+                descriptors.extend((video_read, video_write))
+                audio_read, audio_write = os.pipe()
+                descriptors.extend((audio_read, audio_write))
+                read_fds = (video_read, audio_read)
+                inputs = [
+                    "-f",
+                    "mpegts",
+                    "-i",
+                    f"pipe:{video_read}",
+                    "-f",
+                    kind,
+                    "-ar",
+                    rate,
+                    "-ac",
+                    "1",
+                    "-i",
+                    f"pipe:{audio_read}",
+                ]
+                mapper = ["-map", "1:a:0"]
+                tee = await launch(
+                    sys.executable,
+                    "-m",
+                    "tapo_bridge.child",
+                    "tee",
+                    str(source),
+                    str(video_write),
+                    str(audio_write),
+                    pass_fds=(video_write, audio_write),
+                )
+                children.append(tee)
+            codec = (
+                ["-c:v", "copy"]
+                if video == "h264"
+                else [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-threads",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*2)",
+                ]
+            )
+            muxer = await launch(
+                "prlimit",
+                f"--fsize={file_limit}:{file_limit}",
+                "--",
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "pipe,file",
+                "-analyzeduration",
+                "2000000",
+                "-probesize",
+                "750000",
+                *inputs,
+                "-map",
+                "0:v:0",
+                *mapper,
+                *codec,
+                "-c:a",
+                "copy" if audio and audio[0] == "aac" else "aac",
+                "-f",
+                "hls",
+                "-hls_time",
+                "2",
+                "-hls_list_size",
+                "5",
+                "-hls_delete_threshold",
+                "2",
+                "-hls_flags",
+                "delete_segments+temp_file+omit_endlist",
+                "-hls_segment_filename",
+                str(item.path / "segment-%06d.ts"),
+                str(item.path / "index.m3u8"),
+                pass_fds=read_fds,
+            )
+            children.append(muxer)
+            for fd in descriptors:
+                os.close(fd)
+            descriptors.clear()
+            producer = asyncio.create_task(
+                self.cloud.preview(
+                    camera,
+                    source,
+                    seconds=LIVE_SECONDS,
+                    resolution=item.resolution,
+                    limit=file_limit,
+                )
+            )
+            encoded = asyncio.create_task(muxer.wait())
+            tasks.extend((producer, encoded))
+            startup_deadline = time.monotonic() + 30
+            while not (item.path / "index.m3u8").is_file() and not any(task.done() for task in tasks):
+                if time.monotonic() > startup_deadline:
+                    raise BridgeError("operation_timeout")
+                await asyncio.sleep(0.25)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if producer in done:
+                producer.result()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(encoded), timeout=3)
+            elif muxer.returncode or not (item.path / "index.m3u8").is_file():
+                raise BridgeError("relay_failed")
+        finally:
+            for fd in descriptors:
+                os.close(fd)
+            for task in tasks:
+                task.cancel()
+            for proc in children:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            await asyncio.gather(*tasks, *(proc.wait() for proc in children), return_exceptions=True)
+            source.unlink(missing_ok=True)
+
+
+async def launch(*args, pass_fds=()):
+    return await asyncio.create_subprocess_exec(
+        *args,
+        pass_fds=pass_fds,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )

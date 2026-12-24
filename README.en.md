@@ -1,8 +1,8 @@
 # Tapo Cloud Bridge
 
-A self-hosted service that delivers TP-Link Tapo microSD recordings to Telegram. OnTapo 0.1.0 accesses recordings through the TP-Link cloud relay. A camera on another network requires no Tapo Care subscription, VPN, direct IP connection, RTSP or ONVIF. The service reads recordings created by the camera.
+A self-hosted TP-Link Tapo web client for live view, camera controls, microSD recordings and Telegram delivery. OnTapo 0.1.0 accesses recordings through the TP-Link cloud relay. A camera on another network requires no Tapo Care subscription, VPN, direct IP connection, RTSP or ONVIF. The service reads recordings created by the camera.
 
-[Русская документация](README.md) · [Recording detection and sources](docs/recordings.md)
+[Русская документация](README.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Local Telegram Bot API](docs/telegram-api.md) · [Recording detection](docs/recordings.md)
 
 ## Install on Debian 13
 
@@ -29,10 +29,16 @@ For HTTPS access, keep the application on loopback behind a reverse proxy that p
 
 The default poll interval is 30 seconds. The scanner uses the camera's calendar for today and yesterday. SQLite keeps a catch-up cursor for outages and restarts. Configure an IANA time zone per camera if the automatic offset disagrees with the camera's recording calendar.
 
+## Live view and camera controls
+
+- **Live video** starts a relay HLS stream on demand. Select HD or VGA and use the player's audio and fullscreen controls. Up to three cameras can be watched at once. Snapshots use the OnTapo HD capture method. Short 5–30 second clips use the selected profile. Leaving the page releases the stream. An abandoned connection expires automatically.
+- **SD archive** shows the camera-local calendar, timeline, continuous recordings and events. Play, download or enqueue a selected clip using the microSD archive. Delivery status and deduplication are shared with the automatic queue.
+- **Camera controls** show firmware, hardware revision, components, clock, orientation, SD status and readable settings. Where PTZ is reported, set a step or recall a saved position. Gateway-restricted settings are shown as read-only when their getters succeed. Camera and microSD monitoring alerts can also be enabled here.
+
 ## Queue and storage
 
 - One delivery worker limits cloud playback and upload concurrency. Camera polling runs independently across cameras. FFmpeg remuxes supported video codecs to MP4, transcodes incompatible video to H.264 and converts audio to AAC as needed.
-- Files above the public Bot API limit of 50,000,000 bytes are split at video keyframes. If available keyframes cannot produce compliant parts, the job is marked **Too large**. A previously reduced limit can be changed before retrying. Failed jobs can be discarded in **History** to free temporary storage. [Telegram Bot API](https://core.telegram.org/bots/api#sendvideo)
+- Files above the configured limit are split at video keyframes. The public Bot API supports up to 50,000,000 bytes. The official self-hosted server supports up to 2,000,000,000 bytes in `--local` mode. If available keyframes cannot produce compliant parts, the job is marked **Too large**. A previously reduced limit can be changed before retrying. Failed jobs can be discarded in **History** to free temporary storage. [Telegram Bot API](https://core.telegram.org/bots/api#sendvideo)
 - Retryable failures use exponential backoff. The default retry limit is `0`, which keeps retrying temporary failures with a capped delay.
 - If Telegram might have accepted a part but delivery could not be confirmed, the corresponding job becomes **Verify delivery**. Check the chat before marking the part delivered or choosing to resend it. Telegram Bot API provides no idempotency key for `sendVideo`. Confirmed parts survive restarts and are not resent automatically.
 - Temporary files are removed once all parts are confirmed. Completed history and the event log are retained for 90 days by default. Deduplication keys persist after history is pruned. Unresolved jobs remain visible.
@@ -84,3 +90,5 @@ Media tests require `ffmpeg`, `ffprobe`, and `prlimit`. GitHub Actions test push
 ### Checks requiring real equipment
 
 Use the owner's TP-Link account and a C520WS V2 to validate email MFA, refresh, discovery in its actual region, same-day index visibility, segment finalization, local midnight rollover, microSD loop recording, and playback with audio. Use a real bot to verify group and topic delivery. Validate internet outages and LXC restarts with a backlog on the intended installation. OnTapo's upstream proof of microSD retrieval without Tapo Care is for the TC65. C520WS V2 behavior still needs hardware acceptance on the target firmware. [OnTapo verified behavior](https://github.com/noriellecruz/ontapo#what-works)
+
+The 0.1.0 upgrade preserves delivery history and queue data. Before rolling back to 0.1.0, explicitly select the public Bot API and resume delivery if paused. See the [API coverage and hardware acceptance checklist](docs/ontapo-api.md). Live playback uses a locally packaged [hls.js 1.7.5](https://www.npmjs.com/package/hls.js/v/1.7.5).

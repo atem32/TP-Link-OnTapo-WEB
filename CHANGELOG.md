@@ -1,0 +1,15 @@
+# Release notes
+
+## 0.2.0
+
+- Browser client with per-camera metadata, capability states and PTZ controls based on OnTapo 0.1.0.
+- On-demand relay HLS with HD/VGA profiles, browser controls, short MP4 capture and snapshots.
+- Camera-local microSD archive with calendar, timeline, independent playback, downloads and manual Telegram delivery.
+- Optional Telegram monitoring alerts for camera availability and microSD health.
+- Public and self-hosted Telegram Bot API modes with confirmed switching, `getMe` and streaming uploads up to 2000 MB in local mode.
+- Additive SQLite extensions preserve existing delivery receipts and permit rollback to 0.1.0 in public Bot API mode.
+- C520WS V2 live compatibility and account-specific permissions require hardware acceptance. Reboot remains unverified over the cloud.
+
+## 0.1.0
+
+- Initial microSD-to-Telegram delivery, admin web interface and Debian 13 installer.

@@ -1,5 +1,4 @@
 import shutil
-import subprocess
 from datetime import UTC, datetime
 
 import httpx
@@ -12,42 +11,6 @@ from tapo_bridge.errors import BridgeError
 from tapo_bridge.media import Media
 from tapo_bridge.service import Service
 from tapo_bridge.telegram import Telegram
-
-
-@pytest.fixture(scope="module")
-def footage(tmp_path_factory):
-    if not shutil.which("ffmpeg"):
-        pytest.skip("FFmpeg is required for media integration tests")
-    target = tmp_path_factory.mktemp("fixtures") / "microSD.ts"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=480x270:rate=15",
-            "-t",
-            "8",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "2",
-            "-g",
-            "15",
-            "-preset",
-            "ultrafast",
-            "-qp",
-            "5",
-            "-f",
-            "mpegts",
-            str(target),
-        ],
-        check=True,
-    )
-    return target
 
 
 class RelayFixture:

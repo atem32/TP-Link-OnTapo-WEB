@@ -35,6 +35,7 @@ jobs:
           ruff format --check tapo_bridge tests
           node --input-type=module --check < tapo_bridge/static/app.js
           node --input-type=module --check < tapo_bridge/static/i18n.js
+          node --input-type=module --check < tapo_bridge/static/client.js
           shellcheck -x deploy/*.sh
       - name: Run unit, integration and Chromium tests
         run: python -m pytest -q
@@ -66,4 +67,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --verify-tag --generate-notes
+        run: gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --verify-tag --notes-file CHANGELOG.md

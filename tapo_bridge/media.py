@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import os
@@ -16,6 +17,7 @@ TOOLS = ("ffmpeg", "ffprobe", "prlimit")
 class Media:
     def __init__(self, path: Path):
         self.path = path
+        self.disk_lock = asyncio.Lock()
 
     def available(self):
         return all(shutil.which(tool) for tool in TOOLS)
@@ -116,92 +118,115 @@ class Media:
         if got > expected + 3:
             raise BridgeError("media_invalid")
 
-    async def prepare(self, job, cloud, settings):
-        job_id = job["id"]
-        stage, ready = self.stage(job_id), self.ready(job_id)
-        shutil.rmtree(stage, ignore_errors=True)
-        self.clean(job_id)
-        stage.mkdir(mode=0o700)
-        try:
-            limit = self.budget(settings) // 2
-            if limit < 8 * MIB:
-                raise BridgeError("disk_limit")
-            raw, pcm, master = (stage / filename for filename in ("clip.ts", "clip.g711", "master.mp4"))
-            await cloud.download(job, raw, limit)
-            video, duration, audio = await self.probe(raw)
-            expected = job["end"] - job["start"]
-            # The relay may include extra tail packets. Trim at mux time.
+    async def audio_layout(self, raw, pcm, settings):
+        output = await run_process(
+            sys.executable,
+            "-m",
+            "tapo_bridge.child",
+            "audio",
+            str(raw),
+            str(pcm),
+            str(max(MIB, min(raw.stat().st_size, self.budget(settings) // 3))),
+            deadline=300,
+            capture=True,
+        )
+        encoding = output.decode().strip()
+        if encoding in {"alaw 8000", "mulaw 16000", "none"}:
+            return encoding
+        raise BridgeError("media_invalid")
+
+    async def materialize(
+        self, stage, produce, settings, *, expected=None, compatible=False, source_limit=None
+    ):
+        limit = self.budget(settings) // 2
+        if source_limit:
+            limit = min(limit, source_limit)
+        if limit < 8 * MIB:
+            raise BridgeError("disk_limit")
+        raw, pcm, master = (stage / filename for filename in ("clip.ts", "clip.g711", "master.mp4"))
+        await produce(raw, limit)
+        video, duration, audio = await self.probe(raw)
+        if expected is not None:
             tolerance = min(2, max(0.35, expected * 0.1))
             if duration + tolerance < expected:
                 raise BridgeError("incomplete_clip")
-            audio_input = []
-            audio_mapping = ["-map", "0:a:0?"]
-            if not audio:
-                result = await run_process(
-                    sys.executable,
-                    "-m",
-                    "tapo_bridge.child",
-                    "audio",
-                    str(raw),
-                    str(pcm),
-                    str(max(MIB, min(raw.stat().st_size, self.budget(settings) // 4))),
-                    deadline=120,
-                    capture=True,
-                )
-                encoding = result.decode().strip()
-                if encoding in {"alaw 8000", "mulaw 16000"}:
-                    kind, rate = encoding.split()
-                    audio_input = ["-f", kind, "-ar", rate, "-ac", "1", "-i", pcm]
-                    audio_mapping = ["-map", "1:a:0"]
-                elif encoding != "none":
-                    raise BridgeError("media_invalid")
-            video_codec = (
-                ["-c:v", "copy"]
-                if video in {"h264", "hevc", "mpeg4", "av1"}
-                else [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-threads",
-                    "2",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]
-            )
-            if video == "hevc":
-                video_codec += ["-tag:v", "hvc1"]
-            await self.ffmpeg(
-                self.budget(settings),
-                "-protocol_whitelist",
-                "file",
-                "-f",
-                "mpegts",
-                "-i",
-                raw,
-                *audio_input,
-                "-map",
-                "0:v:0",
-                *audio_mapping,
-                *video_codec,
-                "-c:a",
-                "copy" if audio and audio[0] == "aac" else "aac",
-                "-movflags",
-                "+faststart",
-                "-t",
-                str(expected),
-                master,
-            )
-            raw.unlink()
-            pcm.unlink(missing_ok=True)
-            _, actual, _ = await self.probe(master)
+        audio_input = []
+        audio_mapping = ["-map", "0:a:0?"]
+        if not audio:
+            encoding = await self.audio_layout(raw, pcm, settings)
+            if encoding != "none":
+                kind, rate = encoding.split()
+                audio_input = ["-f", kind, "-ar", rate, "-ac", "1", "-i", pcm]
+                audio_mapping = ["-map", "1:a:0"]
+        passthrough = {"h264"} if compatible else {"h264", "hevc", "mpeg4", "av1"}
+        video_codec = (
+            ["-c:v", "copy"]
+            if video in passthrough
+            else [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if video == "hevc" and video in passthrough:
+            video_codec += ["-tag:v", "hvc1"]
+        await self.ffmpeg(
+            self.budget(settings),
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mpegts",
+            "-i",
+            raw,
+            *audio_input,
+            "-map",
+            "0:v:0",
+            *audio_mapping,
+            *video_codec,
+            "-c:a",
+            "copy" if audio and audio[0] == "aac" else "aac",
+            "-movflags",
+            "+faststart",
+            *([] if expected is None else ["-t", str(expected)]),
+            master,
+            deadline=max(600, min(7200, duration * 2)),
+        )
+        raw.unlink()
+        pcm.unlink(missing_ok=True)
+        _, actual, _ = await self.probe(master)
+        if expected is not None:
             self.verify_duration(actual, expected)
-            parts = await self.split(master, actual, settings)
-            sizes = [part.stat().st_size for part in parts]
-            self.sync_ready(stage, ready)
-            return sizes
-        finally:
+        return master, actual
+
+    async def prepare(self, job, cloud, settings):
+        async with self.disk_lock:
+            job_id = job["id"]
+            stage, ready = self.stage(job_id), self.ready(job_id)
             shutil.rmtree(stage, ignore_errors=True)
+            self.clean(job_id)
+            stage.mkdir(mode=0o700)
+            try:
+
+                async def fetch(path, limit):
+                    await cloud.download(job, path, limit)
+
+                master, duration = await self.materialize(
+                    stage,
+                    fetch,
+                    settings,
+                    expected=job["end"] - job["start"],
+                )
+                parts = await self.split(master, duration, settings)
+                sizes = [part.stat().st_size for part in parts]
+                self.sync_ready(stage, ready)
+                return sizes
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
 
     async def split(self, master, duration, settings):
         size = master.stat().st_size

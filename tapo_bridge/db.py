@@ -35,15 +35,24 @@ class DB:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=FULL")
-        migrations = sorted(Path(__file__).with_name("migrations").glob("*.sql"))
+        migrations = Path(__file__).with_name("migrations")
         current = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if current > len(migrations):
+        if current > 1:
             self.conn.close()
             raise RuntimeError("database_version_too_new")
-        for version, migration in enumerate(migrations, 1):
-            if version > current:
+        if current == 0:
+            initial = (migrations / "001_initial.sql").read_text()
+            self.conn.executescript(f"BEGIN IMMEDIATE;\n{initial}\nPRAGMA user_version=1;\nCOMMIT;")
+        # These extensions leave the baseline readable by 0.1.0, including
+        # deliveries added after upgrading. Their own markers are transactional.
+        for extension in sorted(migrations.glob("0[0-9][0-9]_*.sql")):
+            if extension.name.startswith("001_"):
+                continue
+            marker = f"schema:{extension.stem}"
+            if not self.get(marker):
                 self.conn.executescript(
-                    f"BEGIN IMMEDIATE;\n{migration.read_text()}\nPRAGMA user_version={version};\nCOMMIT;"
+                    f"BEGIN IMMEDIATE;\n{extension.read_text()}\n"
+                    f"INSERT INTO config VALUES ('{marker}', 'true');\nCOMMIT;"
                 )
 
     def close(self):
@@ -98,6 +107,24 @@ class DB:
 
     def camera(self, camera_id):
         return self.one("SELECT * FROM cameras WHERE id=?", (camera_id,))
+
+    def invalidate_features(self):
+        with self.transaction():
+            self.conn.execute("DELETE FROM camera_features")
+            self.conn.execute("DELETE FROM camera_monitor")
+
+    def manual_job(self, camera_id, start, end, video_type, now):
+        with self.transaction():
+            if self.one("SELECT 1 FROM delivered WHERE camera_id=? AND start=?", (camera_id, start)):
+                return None
+            self.conn.execute(
+                """INSERT INTO jobs(camera_id,start,end,video_type,updated,manual) VALUES (?,?,?,?,?,1)
+                   ON CONFLICT(camera_id,start) DO UPDATE SET manual=1""",
+                (camera_id, start, end, video_type, now),
+            )
+            return self.one(
+                "SELECT id,state FROM jobs WHERE camera_id=? AND start=?", (camera_id, start)
+            )
 
     def configure_camera(self, camera_id, config: CameraConfig, now: int):
         old = self.camera(camera_id)
@@ -243,6 +270,7 @@ class DB:
                    (SELECT 1 FROM parts WHERE job_id=jobs.id AND state='sending')"""
             )
             self.conn.execute("UPDATE jobs SET state='ready' WHERE state='sending'")
+            self.conn.execute("UPDATE camera_alerts SET state='uncertain' WHERE state='sending'")
 
     def next_job(self, now, global_chat, cloud_ready):
         return self.one(
@@ -250,7 +278,7 @@ class DB:
                       c.chat_id AS override_chat,c.topic_id AS override_topic
                FROM jobs j JOIN cameras c ON c.id=j.camera_id
                WHERE j.state IN ('pending','retry','ready') AND j.next_at<=?
-               AND c.present=1 AND c.enabled=1 AND coalesce(j.chat_id,c.chat_id,?) IS NOT NULL
+               AND c.present=1 AND (c.enabled=1 OR j.manual=1) AND coalesce(j.chat_id,c.chat_id,?) IS NOT NULL
                AND (? OR EXISTS(SELECT 1 FROM parts WHERE job_id=j.id))
                ORDER BY j.start,j.id LIMIT 1""",
             (now, global_chat, cloud_ready),
@@ -371,6 +399,7 @@ class DB:
     def prune(self, before):
         with self.transaction():
             self.conn.execute("DELETE FROM events WHERE at<?", (before,))
+            self.conn.execute("DELETE FROM camera_alerts WHERE at<? AND state!='pending'", (before,))
             self.conn.execute(
                 "DELETE FROM jobs WHERE updated<? AND state IN ('sent','discarded')", (before,)
             )

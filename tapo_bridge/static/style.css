@@ -118,3 +118,27 @@ tr:last-child td { border-bottom: 0; }
   .metric { min-height: 123px; }
   .metric strong { font-size: 23px; }
 }
+.live-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+.live-grid .panel { align-content: start; }
+.screen { aspect-ratio: 16 / 9; overflow: hidden; border-radius: 10px; background: #101320; display: grid; place-items: center; }
+.screen video, .archive-player { display: block; width: 100%; max-height: 65vh; aspect-ratio: 16 / 9; background: #101320; }
+.archive-player { margin: 10px 0; border-radius: 10px; }
+.quality, .capture-label input, .step input { width: auto; max-width: 90px; }
+.capture-label { display: flex; align-items: center; gap: 5px; font-size: 13px; }
+.capture-label input { width: 65px; }
+.snapshot { display: block; max-width: 100%; max-height: 42vh; border-radius: 10px; margin-bottom: 10px; }
+.asset-link { display: inline-flex; }
+.control-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 16px 0; align-items: start; }
+.reading-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; margin-top: 15px; }
+.camera-reading { background: var(--soft); border-radius: 8px; border: 1px solid var(--line); margin-top: 9px; padding: 10px; }
+.camera-reading summary .badge { margin-inline-start: 5px; }
+.camera-reading pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow: auto; font-size: 12px; }
+.archive-layout { display: grid; grid-template-columns: minmax(255px, .75fr) minmax(0, 1.65fr); align-items: start; gap: 15px; }
+.archive-layout > .section { margin-top: 0; min-width: 0; }
+.calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; margin-top: 15px; text-align: center; }
+.calendar button { padding: 3px; min-height: 34px; }
+.calendar button:disabled { opacity: .46; cursor: default; }
+#archive-timeline { display: block; width: 100%; height: auto; margin: 15px 0 0; cursor: pointer; }
+#archive-kind, #camera-preset { width: auto; max-width: 100%; }
+.archive-list { max-height: 60vh; overflow-y: auto; margin-top: 6px; }
+@media (max-width: 900px) { .control-grid, .archive-layout { grid-template-columns: 1fr; } }

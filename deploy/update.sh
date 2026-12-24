@@ -102,6 +102,20 @@ systemd-analyze verify "$version_dir/deploy/tapo-bridge.service"
 install -o "$service_user" -g "$service_user" -m 0600 /dev/null "$app_state/.maintenance"
 staged=1
 systemctl stop "$unit"
+if ! "$version_dir/venv/bin/python" -I -c 'from tapo_bridge.telegram import LOCAL_MAX' >/dev/null 2>&1; then
+    python3 - "$app_state/bridge.sqlite3" <<'PYTHON'
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as db:
+    row = db.execute("SELECT value FROM config WHERE key='telegram_api'").fetchone()
+config = json.loads(row[0]) if row else {}
+if config.get("mode") == "local" or config.get("paused"):
+    raise SystemExit("The previous release uses the public Bot API. Switch to public mode explicitly before downgrading.")
+PYTHON
+fi
 python3 - "$app_state/bridge.sqlite3" "$scratch/database.partial" <<'PY'
 import sqlite3
 import sys

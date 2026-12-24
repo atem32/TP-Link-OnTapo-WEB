@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -53,6 +53,13 @@ class CameraConfig(Route):
             except (ZoneInfoNotFoundError, ValueError):
                 raise ValueError("invalid_timezone") from None
         return value
+
+
+class TelegramAPI(Input):
+    mode: Literal["public", "local"] = "public"
+    address: str = Field("", max_length=240)
+    max_bytes: int = Field(TELEGRAM_MAX_BYTES, ge=MIB, le=2_000_000_000)
+    confirmed: bool = False
 
 
 class TelegramConfig(Route):

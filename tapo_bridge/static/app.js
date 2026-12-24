@@ -1,12 +1,13 @@
+import {cameraClient} from "./client.js";
 import {words} from "./i18n.js";
 
 const $ = (selector) => document.querySelector(selector);
-const pages = {overview: "◫", cameras: "▣", telegram: "↗", history: "◷", cloud: "☁", settings: "⚙", logs: "≡"};
+const pages = {overview: "◫", cameras: "▣", live: "▷", archive: "◴", control: "⌖", telegram: "↗", history: "◷", cloud: "☁", settings: "⚙", logs: "≡"};
 const states = ["pending", "preparing", "ready", "sending", "retry", "sent", "failed", "oversize", "uncertain", "discarded"];
 const settingGroups = {
   poll: ["poll_seconds", "settle_seconds", "stable_seconds"],
   retries: ["retry_base", "retry_max", "max_attempts"],
-  storage: ["spool_mib", "reserve_mib", "retention_days", "telegram_bytes"],
+  storage: ["spool_mib", "reserve_mib", "retention_days"],
 };
 let language = localStorage.getItem("tapo-language") || (navigator.language.startsWith("ru") ? "ru" : "en");
 let theme = localStorage.getItem("tapo-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
@@ -24,9 +25,9 @@ const timeTag = (value) => value ? `<time datetime="${new Date(value * 1000).toI
 const number = (value) => new Intl.NumberFormat(language).format(value);
 const bytes = (value) => value == null ? "—" : value < 1024 ** 2 ? `${number(Math.round(value / 1024))} KiB` : `${number(Math.round(value / 1024 ** 2 * 10) / 10)} MiB`;
 const route = (fields) => ({chat_id: fields.chat_id?.trim() || null, topic_id: fields.topic_id ? Number(fields.topic_id) : null});
-const positive = new Set(["connected", "online", "sent", "INFO"]);
-const negative = new Set(["offline", "failed", "oversize", "ERROR", "relogin"]);
-const warning = new Set(["uncertain", "retry", "WARNING", "waiting"]);
+const positive = new Set(["connected", "online", "sent", "working", "INFO"]);
+const negative = new Set(["offline", "failed", "oversize", "ERROR", "relogin", "restricted", "unsupported"]);
+const warning = new Set(["uncertain", "retry", "WARNING", "waiting", "unverified", "unavailable"]);
 const badge = (code) => `<span class="badge ${positive.has(code) ? "good" : negative.has(code) ? "bad" : warning.has(code) ? "warn" : ""}">${html(t(code))}</span>`;
 const field = (name, value = "", options = {}) => `<label class="field">${html(t(options.label || name))}
   <input name="${name}" type="${options.type || "text"}" value="${html(value)}"
@@ -84,6 +85,7 @@ function applyPreferences() {
 }
 
 function showAuth() {
+  client.leave();
   renderId++;
   $("#shell").hidden = true;
   const auth = $("#auth");
@@ -152,7 +154,10 @@ function cameraCard(camera, id) {
   }
   return `<section class="panel stack"><div class="section-head">
     <div><h2>${html(camera.label || camera.name)}</h2><p class="small">${html(camera.model)} · ${html(t("lastPoll"))} ${timeTag(camera.last_poll)}</p></div>
-    ${badge(camera.present ? camera.status : "missing")}</div>${details}${archive}</section>`;
+    ${badge(camera.present ? camera.status : "missing")}</div>
+    ${camera.present ? `<div class="actions"><a class="btn" href="#control/${id}">${html(t("control"))}</a>
+      <a class="btn" href="#archive/${id}">${html(t("archive"))}</a><a class="btn" href="#live">${html(t("live"))}</a></div>` : ""}
+    ${details}${archive}</section>`;
 }
 
 async function cameras() {
@@ -168,7 +173,7 @@ async function telegram() {
     ${field("token", "", {type: "password", autocomplete: "off", placeholder: data.has_token ? "tokenSaved" : "tokenMissing"})}
     ${routeFields(data)}</div><p class="hint">${html(t("topicHint"))}</p><div class="actions">
     ${button("save", null, "primary")}${button("test", "telegram-test")}
-    ${data.has_token ? button("clearToken", "telegram-clear", "danger") : ""}</div></form>`);
+    ${data.has_token ? button("clearToken", "telegram-clear", "danger") : ""}</div></form>`) + await client.telegramApi();
 }
 
 async function cloud() {
@@ -250,26 +255,36 @@ async function logs() {
     paging(data), filterField(["INFO", "WARNING", "ERROR"]));
 }
 
-const renderers = {overview, cameras, telegram, cloud, settings, history, logs};
+const client = cameraClient({api, t, html, button, field, heading, section, badge, dateTime, bytes, toast, render});
+const renderers = {overview, cameras, live: client.live, archive: client.archive, control: client.control,
+  telegram, cloud, settings, history, logs};
 
 async function render() {
   applyPreferences();
   if (!authenticated) { showAuth(); return; }
-  const locationPage = location.hash.slice(1);
+  const [locationPage, camera] = location.hash.slice(1).split("/");
   const next = Object.hasOwn(pages, locationPage) ? locationPage : "overview";
-  if (page !== next) { filter = ""; before = ""; }
+  if (page !== next) {
+    filter = ""; before = "";
+    $("#view").innerHTML = heading(next) + empty("loading");
+  }
   page = next;
+  client.before(page, Number(camera));
   chrome();
   const id = ++renderId;
   try {
     const content = await renderers[page]();
-    if (id === renderId) $("#view").innerHTML = content;
+    if (id === renderId) {
+      $("#view").innerHTML = content;
+      client.mounted(page);
+    }
   } catch (error) {
     if (id === renderId) $("#view").innerHTML = heading(page, button("refresh", "refresh")) + empty(error.message);
   }
 }
 
 async function submit(kind, fields, id) {
+  if (kind.startsWith("ui-")) return client.submit(kind, fields, id);
   if (kind === "admin") {
     await api("login", "POST", {password: fields.password});
     authenticated = true;
@@ -281,14 +296,21 @@ async function submit(kind, fields, id) {
     await api(`cameras/${id}/backfill`, "POST", {...fields, confirmed: true});
     toast("backfill_requested");
   } else if (kind === "telegram") {
-    await api("telegram", "PUT", {...route(fields), token: fields.token.trim() || null});
+    const saved = await api("telegram", "PUT", {...route(fields), token: fields.token.trim() || null});
+    const token = document.querySelector('form[data-form="telegram"] input[name="token"]');
+    if (token) {
+      token.value = "";
+      token.placeholder = t(saved.has_token ? "tokenSaved" : "tokenMissing");
+    }
     toast("saved");
+    return;
   } else if (kind === "cloud") {
     await api("cloud/login", "POST", fields);
   } else if (kind === "code") {
     await api("cloud/mfa/verify", "POST", {code: fields.code.trim()});
   } else if (kind === "settings") {
-    await api("settings", "PUT", Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, Number(value)])));
+    const current = await api("settings");
+    await api("settings", "PUT", {...current, ...Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, Number(value)]))});
     toast("saved");
   }
   await render();
@@ -319,6 +341,7 @@ document.addEventListener("click", async (event) => {
   const id = Number(element.dataset.id);
   element.disabled = true;
   try {
+    if (action.startsWith("ui-")) { await client.action(action, element); return; }
     if (action === "language") {
       language = language === "ru" ? "en" : "ru";
       localStorage.setItem("tapo-language", language);
@@ -326,6 +349,7 @@ document.addEventListener("click", async (event) => {
       theme = theme === "dark" ? "light" : "dark";
       localStorage.setItem("tapo-theme", theme);
     } else if (action === "logout") {
+      client.leave();
       await api("logout", "POST");
       authenticated = false;
     } else if (action === "discover") {
@@ -370,7 +394,7 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("change", (event) => {
-  if (event.target.id !== "filter") return;
+  if (event.target.id !== "filter") { client.change(event); return; }
   filter = event.target.value;
   before = "";
   render();

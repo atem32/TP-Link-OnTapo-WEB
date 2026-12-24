@@ -3,6 +3,7 @@ import json
 import re
 import sys
 import time
+from collections import defaultdict
 
 import httpx
 from ontapo import AuthError, CloudError, DeviceError, MFARequired, OnTapo, OnTapoError, Unauthorized
@@ -10,7 +11,14 @@ from ontapo import AuthError, CloudError, DeviceError, MFARequired, OnTapo, OnTa
 from .errors import BridgeError
 from .process import run_process
 
-KNOWN_CHILD_CODES = {"relay_empty", "relay_busy", "relay_failed", "cloud_network", "disk_limit"}
+KNOWN_CHILD_CODES = {
+    "relay_empty",
+    "relay_busy",
+    "relay_failed",
+    "cloud_network",
+    "disk_limit",
+    "cloud_permission",
+}
 TP_HOST = re.compile(r"(?:[a-z0-9-]+\.)+tplinkcloud\.com", re.IGNORECASE)
 
 
@@ -27,6 +35,7 @@ class Cloud:
         self.reauth = db.get("cloud_reauth", False)
         self.refresh_failures = 0
         self.refresh_after = 0
+        self.playback_locks = defaultdict(asyncio.Lock)
 
     @property
     def usable(self):
@@ -61,6 +70,7 @@ class Cloud:
         if login:
             self.generation += 1
             self.db.discover([])
+            self.db.invalidate_features()
         self.db.event("INFO", "cloud_signed_in" if login else "cloud_refreshed")
 
     async def login(self, email, password):
@@ -148,6 +158,7 @@ class Cloud:
             self.reauth = False
             self.db.put("cloud_reauth", False)
             self.db.discover([])
+            self.db.invalidate_features()
             self.db.event("INFO", "cloud_signed_out")
 
     async def refresh(self, previous, generation):
@@ -201,11 +212,13 @@ class Cloud:
                     if exc.status_code == 429
                     else "cloud_model_rejected"
                     if exc.status_code == 400
+                    else "cloud_permission"
+                    if exc.status_code == 403
                     else "cloud_gateway",
                     retry_after=60 if exc.status_code == 429 else 0,
                 ) from None
             except DeviceError as exc:
-                code = {-71114: "no_sd_card", -40101: "cloud_model_rejected"}.get(exc.error_code)
+                code = {-71114: "no_sd_card", -40101: "camera_unsupported"}.get(exc.error_code)
                 raise BridgeError(code or "camera_unavailable") from None
             except (httpx.HTTPError, OSError, OnTapoError, ValueError):
                 raise BridgeError("cloud_network") from None
@@ -239,15 +252,51 @@ class Cloud:
 
         return await self.call(search_day, host=camera["host"])
 
+    async def device(self, camera, operation):
+        async def apply(snapshot):
+            async with self.client.from_dict(snapshot) as session:
+                return await operation(session.device(camera["device_id"], name=camera.get("name", "")))
+
+        return await self.call(apply, host=camera["host"])
+
+    async def preview(self, camera, path, *, seconds, resolution, limit, snapshot=False):
+        await self.media_child(
+            camera,
+            path,
+            limit,
+            {
+                "operation": "snapshot" if snapshot else "preview",
+                "seconds": seconds,
+                "resolution": resolution,
+            },
+            seconds + 55,
+        )
+
     async def download(self, job, path, limit):
-        async def playback(snapshot):
+        device_id = job["device_id"]
+        # The relay grants one playback slot per physical camera. Both archive
+        # and delivery acquire this lock before consuming the slot.
+        lock = self.playback_locks[device_id]
+        if lock.locked():
+            raise BridgeError("relay_busy", retry_after=10)
+        async with lock:
+            await self.media_child(
+                job,
+                path,
+                limit,
+                {"clip": [job["start"], job["end"], job["video_type"]]},
+                min(14_400, max(180, (job["end"] - job["start"]) * 4 + 260)),
+            )
+
+    async def media_child(self, camera, path, limit, arguments, deadline):
+        async def transfer(snapshot):
             data = json.dumps(
                 {
                     "session": snapshot,
-                    "device_id": job["device_id"],
+                    "device_id": camera["device_id"],
                     "path": str(path),
-                    "clip": [job["start"], job["end"], job["video_type"]],
                     "limit": limit,
+                    **arguments,
                 }
             ).encode()
             output = await run_process(
@@ -256,7 +305,7 @@ class Cloud:
                 "tapo_bridge.child",
                 data=data,
                 capture=True,
-                deadline=min(14_400, max(180, (job["end"] - job["start"]) * 4 + 260)),
+                deadline=deadline,
                 error="relay_failed",
             )
             result = output.decode().strip()
@@ -265,4 +314,4 @@ class Cloud:
             if result != "ok":
                 raise BridgeError(result if result in KNOWN_CHILD_CODES else "relay_failed")
 
-        await self.call(playback, host=job["host"])
+        await self.call(transfer, host=camera["host"])
