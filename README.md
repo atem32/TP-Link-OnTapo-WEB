@@ -1,117 +1,70 @@
 # Tapo Cloud Bridge
 
-Веб-клиент для камер TP-Link Tapo с просмотром живого видео, управлением камерой, архивом microSD и доставкой записей в Telegram. OnTapo 0.1.0 скачивает записи через облачный ретранслятор TP-Link. Камере в другой сети не нужны Tapo Care, VPN, входящий доступ к IP-адресу, RTSP или ONVIF. Сервис работает с записями, которые камера создала сама.
+Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Tapo cameras. With a supported camera, account and OnTapo version, it can read microSD recordings over TP-Link's cloud infrastructure without Tapo Care, a VPN or a direct connection to the camera. It supports browser live view, selective camera controls, microSD playback and export, camera event labels, and automatic or manual video delivery to Telegram.
 
-[English](README.en.md) · [Карта API OnTapo](docs/ontapo-api.md) · [Локальный Telegram Bot API](docs/telegram-api.md) · [Обнаружение записей](docs/recordings.md)
+[Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/Tapo/releases)
 
-## Установка на Debian 13
+## Requirements
 
-Получите исходники через авторизованный доступ к репозиторию или распакуйте архив релиза.
+- Debian 12 or 13 with systemd, on amd64 or arm64, including a Debian container on Proxmox LXC. The installer provisions Python 3.13, FFmpeg and the required Python packages.
+- Outbound HTTPS access to GitHub, PyPI, TP-Link and the configured Telegram endpoint. Debian 12 uses a separate verified CPython build. Debian 13 uses its packaged Python 3.13.
+- Free space for downloaded clips, generated MP4 or ZIP files, and the configured free-space reserve. Keep the spool on local storage.
+- A TP-Link account authorized to access each camera. Use the owner account to establish what a camera supports. A shared account can have access to fewer operations.
 
-```bash
-sudo bash deploy/install.sh
+## Install
+
+On the target host or container, run this command as root after the repository is public.
+
+```sh
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /tmp/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /tmp/tapo-bridge-install.sh
 ```
 
-Установщик добавит Python 3.13 и FFmpeg, создаст отдельного пользователя `tapo-bridge`, запустит systemd-сервис и один раз покажет случайный пароль администратора. По умолчанию интерфейс слушает `127.0.0.1:8080`. Для доступа с рабочей машины используйте SSH до контейнера, затем откройте `http://127.0.0.1:8080/`.
+The installer selects the latest stable release from 0.5.0 onward, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /tmp/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
 
-```bash
-ssh -N -L 8080:127.0.0.1:8080 admin@lxc-host
+The default listener is `http://127.0.0.1:8080/`. To open it from another computer, forward the port from a trusted SSH connection and open that URL on your workstation.
+
+```sh
+ssh -N -L 8080:127.0.0.1:8080 user@debian-host
 ```
 
-Для доступа через HTTPS оставьте приложение на loopback и настройте обратный прокси с сохранением заголовка `Host`. Задайте `TAPO_PUBLIC_ORIGIN=https://tapo.example.net` в `/etc/tapo-bridge/bridge.env`, включая нестандартный порт, если он используется. Это включает флаг Secure для cookie администратора. Перезапустите сервис после изменения настроек. `TAPO_BIND` и `TAPO_PORT` задают адрес и порт, а `TAPO_ALLOWED_HOSTS` принимает дополнительные имена через запятую.
+For shared network access, use an HTTPS reverse proxy that preserves `Host`, keep the service on loopback, and set `TAPO_PUBLIC_ORIGIN=https://tapo.example.net` in `/etc/tapo-bridge/bridge.env`. Restart the service after editing this file.
 
-## Подключение
+## First use
 
-1. Войдите в панель и откройте **Аккаунт TP-Link**. При MFA запросите код на электронную почту и подтвердите вход. Пароль TP-Link не сохраняется.
-2. В **Telegram** укажите токен бота и Chat ID. Для форума добавьте Topic ID. Например, ссылка на тему закрытой супергруппы вида `https://t.me/c/123456789/42` обычно соответствует Chat ID `-100123456789` и Topic ID `42`. Добавьте бота в группу с правами на отправку сообщений и видео. Для личного чата сначала запустите бота. Сохраните параметры и отправьте тестовое сообщение.
-3. Откройте **Камеры**. Устройства обнаруживаются автоматически, также доступна кнопка ручного обнаружения. Включите обработку для нужных камер. Для отдельного получателя укажите Chat ID и Topic ID на карточке. Пустой Chat ID использует маршрут по умолчанию.
-4. После первого включения в очередь попадают сегменты, начавшиеся с этого момента. **Импорт старых записей** принимает подтверждённый диапазон до 31 дня по календарю камеры. Пауза останавливает опрос и новые отправки по камере. При возобновлении сервис догоняет записи с момента первого включения. Уже начатый запрос может завершиться.
+1. Sign in with the generated password. Open **TP-Link account** and sign in. If prompted for MFA, request and enter the email code. The bridge keeps the cloud session in protected local storage.
+2. Open **Cameras**, discover devices and enable automatic processing for the cameras you want to monitor. Approve an older date range explicitly if you want to import recordings created before enablement.
+3. In **Telegram**, enter the bot token and Chat ID. Add a Topic ID for a forum topic. Start a private chat with the bot or give it permission to send videos in the group. Save and send a test message. Per-camera routes can override the default route.
+4. Use **Live video**, **Camera controls** and **SD archive**. Select one MP4 or export several recordings to ZIP. The archive supports an entire day or a range of up to 62 days.
 
-По умолчанию опрос выполняется каждые 30 секунд. Текущий и предыдущий дни проверяются по времени камеры. SQLite хранит прогресс догоняющего опроса после отключения сети или перезагрузки. Если автоматический часовой пояс отличается от календаря записей, укажите часовой пояс IANA на карточке камеры.
+The public Telegram Bot API is the default. The official self-hosted Telegram Bot API server is optional and available separately, with larger upload limits and a manual transition using Telegram's `logOut`. [Telegram Bot API setup](docs/telegram-api.md)
 
-## Просмотр и управление
+To install the PWA, open the bridge through HTTPS or loopback in Chrome or Edge and use the browser's install command. The interface also works in a regular browser tab. The Service Worker caches the public offline screen and its stylesheet.
 
-- **Живое видео** открывает HLS-поток через ретранслятор по нажатию «Начать просмотр». Выберите HD или VGA и используйте встроенные кнопки звука и полноэкранного режима. Для воспроизведения нужен браузер с поддержкой H.264/AAC. Одновременно доступны до трёх камер. Снимок через OnTapo создаётся в HD, короткий ролик длительностью 5–30 секунд записывается в выбранном профиле. Уход со страницы освобождает сессию. При внезапном обрыве соединение освобождается по тайм-ауту.
-- **Архив записей** показывает доступные дни, шкалу, непрерывные записи и события. Выбранный ролик можно открыть, скачать или поставить в очередь Telegram. Воспроизведение использует историю microSD камеры. У уже доставленного ролика сохраняется прежняя отметка.
-- **Управление камерой** показывает ревизию, прошивку, компоненты, локальные часы, ориентацию, SD и доступные параметры. Для заявленного PTZ можно выбрать шаг и позицию. Параметры, отклонённые шлюзом, доступны только для чтения, если соответствующий getter разрешён. В этом же разделе можно включить уведомления о microSD и доступности камеры.
+## Update, rollback and removal
 
-### События камеры
+Rerun the same installer to update. An already current installation is reused and its health is verified. Upgrades keep the database, secrets and selected compatible OnTapo version. Use **Settings → OnTapo library** to manage that dependency independently. [OnTapo management](docs/ontapo-updates.md)
 
-При плановом опросе включённой камеры, открытии её параметров или архива Bridge читает последнее событие через `get_last_alarm()`. События с отметкой времени сохраняются в SQLite с дедупликацией по камере, времени и значению типа. Метод возвращает только последнее событие. Более ранние события между двумя запросами могут быть пропущены. Срок хранения старых событий берётся из настроек истории. Последнее известное событие остаётся на странице камеры.
-
-Событие связывается с записью той же камеры, если его время попадает в интервал от начала включительно до конца исключительно и в доступном индексе получается ровно одно соответствие в обе стороны. Если тип или соответствие неизвестны, событийная запись microSD отображается как «Событие — тип неизвестен». В Telegram подпись для такого видео содержит «Обнаружено событие». Язык подписей выбирается в разделе **Telegram**. Готовность видео по-прежнему проверяется по индексу microSD. [Подтверждённые типы и ограничения](docs/ontapo-api.md#типы-событий--alarm-types)
-
-### Скачивание записей с microSD
-
-Выберите до 200 записей одной камеры за разные даты или скачайте все завершённые записи за день либо период до 62 дней. В выгрузку по датам входят непрерывные записи и события. Страница показывает этап подготовки, число обработанных записей и размеры файлов. Одна запись сохраняется как MP4, несколько записей скачиваются как ZIP с MP4 без сжатия.
-
-Кнопка **Отменить подготовку** останавливает задачу на сервере. После начала скачивания ход передачи и кнопка отмены доступны в браузере. Кнопка **Удалить с сервера** освобождает место сразу. Подготовленный файл хранится 15 минут. Если браузер перестаёт проверять ход подготовки, сервер останавливает её через три минуты. При выгрузке действуют лимит временного хранилища и резерв свободного места. Если места мало, увеличьте лимит или выберите более короткий период. Доставка в Telegram может использовать ретранслятор между роликами выгрузки.
-
-### Установка как приложения
-
-На Windows и macOS откройте сервис в Chrome или Edge через HTTPS либо по loopback-адресу. Используйте команду установки в адресной строке или меню браузера. Кнопка в **Настройки → Установка приложения** появляется, когда браузер разрешает запуск установки со страницы. Ярлык открывает Tapo Cloud Bridge в отдельном окне. Обычная вкладка браузера также доступна. [Справка Chrome](https://support.google.com/chrome/answer/9658361?hl=ru) · [Справка Edge](https://support.microsoft.com/en-us/edge/install-manage-or-uninstall-apps-in-microsoft-edge)
-
-Service Worker сохраняет общедоступный экран недоступности сервера и его стили. Интерфейс, учётные данные, ответы защищённого API и видео загружаются с сервера. Уже открытое окно предложит перезагрузить страницу после обновления интерфейса. Сделайте это после завершения текущей операции. В приложении и браузере действует единый вход администратора.
-
-## Очередь и хранение
-
-- Выгрузка с ретранслятора и отправка выполняются по одной записи за раз. Опрос нескольких камер идёт параллельно. FFmpeg копирует совместимый видеокодек в MP4, преобразует несовместимое видео в H.264 и при необходимости переводит звук в AAC.
-- Видео свыше выбранного лимита делится по ключевым кадрам. Публичный Bot API поддерживает до 50 000 000 байт, официальный локальный сервер в режиме `--local` — до 2 000 000 000 байт. Если доступные ключевые кадры не дают частей нужного размера, сохраняется статус **Превышен размер**. При повторе можно изменить лимит, если он ранее был снижен. Ошибочные ролики можно исключить из доставки и освободить их временное место из **Истории**. [Telegram Bot API](https://core.telegram.org/bots/api#sendvideo)
-- Временные ошибки повторяются с экспоненциальной задержкой. Максимум попыток `0` означает неограниченное число повторов с ограниченной задержкой.
-- Если Telegram мог принять видео, но подтверждение потерялось, запись получает статус **Проверить доставку**. Сверьте нужную часть в чате и выберите **Отметить доставленным** или **Отправить часть снова**. Telegram Bot API не предоставляет ключа идемпотентности для `sendVideo`. Подтверждённые части при перезапуске не отправляются снова.
-- Временные файлы удаляются после подтверждения последней части. История завершённых записей и журнал хранятся 90 дней по умолчанию. Компактные ключи дедупликации сохраняются после очистки. Неразрешённые ошибки и активные задачи остаются видимыми.
-- Состояние хранится в `/var/lib/tapo-bridge`. Секреты записываются атомарно под отдельным системным пользователем с правами `0600` в каталоге `0700`. Резервная копия каталога содержит токены TP-Link и Telegram. Ограничивайте доступ к ней так же, как к оригиналу.
-
-## Обслуживание
-
-```bash
+```sh
+bash /tmp/tapo-bridge-install.sh --rollback
 systemctl status tapo-bridge
-journalctl -u tapo-bridge -f
-curl -fsS http://127.0.0.1:8080/healthz
+journalctl -u tapo-bridge -n 50 --no-pager
 ```
 
-`/healthz` возвращает HTTP 200 для работающих обработчиков, доступной базы и установленных медиакоманд или 503 при локальной неисправности. Проблемы с внешними API отображаются в защищённой панели. Системный журнал содержит коды событий и локальные номера записей.
+To remove the application while retaining data, stop and disable the Bridge and OnTapo update socket, remove the installed Bridge units and `/opt/tapo-bridge`, then reload systemd. Wait for any update to finish before removal. Keep `/etc/tapo-bridge`, `/var/lib/tapo-bridge` and `/var/lib/tapo-ontapo` if you plan to reinstall.
 
-Для смены пароля выполните команду ниже, затем перезапустите сервис для отзыва существующих сессий администратора.
+## Backup and restore
 
-```bash
-sudo -u tapo-bridge /opt/tapo-bridge/current/venv/bin/tapo-bridge \
-  --state /var/lib/tapo-bridge admin
-sudo systemctl restart tapo-bridge
-```
+Wait for any application or OnTapo update to finish, then stop `tapo-ontapo-update.socket` and `tapo-bridge.service`. As root, back up `/etc/tapo-bridge`, `/var/lib/tapo-bridge` and `/var/lib/tapo-ontapo` with ownership and permissions preserved. Store the archive with mode `0600` because it contains cloud credentials and may contain recordings. Start both units after the backup.
 
-### Обновление и откат
+To restore, install a compatible release first. Stop the same units, restore those directories and verify ownership before starting the services. The Bridge state belongs to `tapo-bridge`. Reinstall the recorded OnTapo version through Settings if needed. Confirm `/healthz` and review outstanding deliveries before resuming.
 
-В **Настройки → Библиотека OnTapo** можно проверять PyPI, просматривать изменения и менять библиотеку отдельно от Bridge. При переходе с 0.2.2 используйте скрипт из распакованного нового релиза. [Обновление OnTapo и первый переход](docs/ontapo-updates.md)
+## Tested scope and limitations
 
-Возьмите архив релиза `tapo-cloud-bridge-vX.Y.Z.tar.gz` и его SHA-256 из `SHA256SUMS` на странице релиза. Укажите контрольную сумму для того же файла.
+- Public support starts with Bridge 0.5.0. Earlier tags and releases are internal development records.
+- Automated tests exercise the supported UI and media pipeline with simulated cloud services, including Chromium and WebKit. Upstream verified microSD retrieval without Tapo Care on TC65. Camera hardware revision, firmware, region and account role can affect results. C520WS V2 and shared-access behavior still require acceptance on the target device.
+- OnTapo provides only the latest alarm. Bridge recognizes the confirmed `motion` value and labels other values unknown. Video readiness comes from the microSD recording index. PTZ and related controls depend on reported capabilities and cloud permissions. [Capability matrix](docs/ontapo-api.md) · [Recording detection](docs/recordings.md)
+- TP-Link cloud behavior can change. Protect access to the interface and use only accounts and cameras you are authorized to access. See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 
-```bash
-sudo /opt/tapo-bridge/current/deploy/update.sh tapo-cloud-bridge-vX.Y.Z.tar.gz <SHA256>
-sudo /opt/tapo-bridge/current/deploy/update.sh --rollback
-```
+## Credits and acknowledgements
 
-Обновление собирает отдельное окружение, делает резервную копию SQLite и после запуска проверяет `/healthz`, удерживая опрос и отправки на паузе. При ошибке запуска оно восстанавливает прежний выпуск и копию базы. Ручной откат использует текущие данные, если предыдущая версия принимает их схему. Для несовместимой схемы команда сохраняет работающий выпуск и данные, включая подтверждённые после обновления доставки. Последний снимок хранится в `/var/backups/tapo-bridge/pre-update.sqlite3`.
-
-## Разработка
-
-```bash
-python3.13 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements-runtime.txt '.[test,browser]'
-python -m playwright install --no-shell chromium
-python -m playwright install --with-deps webkit
-pytest -q
-tapo-bridge admin
-tapo-bridge serve
-```
-
-Медиатестам нужны `ffmpeg`, `ffprobe` и `prlimit`. GitHub Actions запускает проверки в `main`, запросах на слияние и тегах версий. Тег вида `vX.Y.Z`, совпадающий с версией пакета, публикует архив, Python-пакеты и контрольные суммы после прохождения тестов. Обновление с 0.1.0 сохраняет старую историю и очередь. Для отката на 0.1.0 сначала явно переключитесь на публичный Bot API и возобновите доставку, если она была приостановлена.
-
-Автотесты используют настольный Chromium, профиль Android в Chromium и профили iPhone и iPad в WebKit. На физических устройствах отдельно проверяйте Chrome для Android, Safari для iOS, диалоги сохранения файлов и установку приложения через Chrome или Edge на Windows и macOS.
-
-### Что проверить на реальном оборудовании
-
-С учётной записью владельца и C520WS V2 нужно проверить MFA и продление облачной сессии, видимость камеры в нужном регионе, появление свежих сегментов в индексе текущего дня, точность их окончания, переход через местную полночь, зацикливание карты и воспроизведение полученного видео со звуком. С реальным ботом проверьте отправку в нужную группу и тему. Для круглосуточной установки отдельно проверьте недоступность интернета, перезапуск LXC и восстановление задач при реальной нагрузке. OnTapo подтверждает поиск и скачивание записей microSD без Tapo Care на TC65. Проверка конкретной прошивки C520WS V2 остаётся обязательной для приёмки. [Проверки OnTapo](https://github.com/noriellecruz/ontapo#what-works)
-
-Дополнительный план проверки живого просмотра, PTZ, прав общего доступа и архива приведён в [карте API](docs/ontapo-api.md). HLS-плеер использует локальную сборку [hls.js 1.7.5](https://www.npmjs.com/package/hls.js/v/1.7.5).
+Tapo Cloud Bridge is an independent application built on [OnTapo by noriellecruz](https://github.com/noriellecruz/ontapo). It is unaffiliated with TP-Link and the OnTapo author. Thanks to OnTapo and hls.js contributors. See [third-party notices](THIRD_PARTY_NOTICES.md) and [contribution instructions](CONTRIBUTING.md).

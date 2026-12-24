@@ -1,3 +1,8 @@
-include README.en.md CHANGELOG.md requirements-runtime.txt
+include CHANGELOG.md requirements-runtime.txt
 recursive-include deploy *.sh *.service *.socket *.py
 recursive-include docs *.md
+include README.ru.md THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md
+prune state
+prune secrets
+prune backups
+global-exclude .env .env.* *.sqlite* *.db *.db-* *.pem *.key *.p12 *.pfx *.har *.pcap* *.log *.bak *.backup

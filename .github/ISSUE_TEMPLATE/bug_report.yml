@@ -1,0 +1,27 @@
+name: Bug report
+description: Report a reproducible problem with Tapo Cloud Bridge
+body:
+  - type: markdown
+    attributes:
+      value: Omit credentials, session cookies, camera identifiers, network addresses and private video. Report security issues privately as described in SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Bridge version, Debian version and architecture
+      placeholder: 0.5.0, Debian 13, amd64
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera model, firmware and account role (if relevant)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce, expected result and actual result
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostic messages

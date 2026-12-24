@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.5.1
+
+- Add a standalone Debian 12 and 13 installer that verifies release archives and reuses the existing updater and rollback.
+- Add secret scanning, reproducible release packaging, project documentation and third-party notices.
+- Use 0.5.0 as the deployment baseline and remove internal-version downgrade paths.
+
 ## 0.5.0
 
 - Read each active camera's latest alarm through OnTapo and retain observed events in SQLite.

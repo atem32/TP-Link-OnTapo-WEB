@@ -12,15 +12,9 @@
 
 Переключение может прервать открытый видеопоток и потребовать заново войти администратором. Сессия TP-Link, конфигурация, очередь и квитанции доставки остаются в рабочем каталоге. Установщик ждёт завершения выполняющихся доставок перед перезапуском. Если очередь занята дольше контрольного интервала, он завершает попытку без переключения. После запуска заново опрашиваются компоненты обнаруженных камер. Когда аккаунт недоступен, опрос ожидает восстановления сессии.
 
-## Переход с 0.2.2 и последующие обновления Bridge
+## Обновления Bridge
 
-Для первого обновления с 0.2.2 или более ранней версии используйте `deploy/update.sh` **из распакованного нового выпуска**, а не копию старого скрипта из `/opt`. Он разворачивает новые systemd-юниты и аккаунт staging. Укажите оригинальный архив и его SHA-256 из `SHA256SUMS`.
-
-```bash
-sudo bash deploy/update.sh /path/to/tapo-cloud-bridge-v0.3.0.tar.gz "$EXPECTED_SHA256"
-```
-
-При последующих обновлениях подходит `/opt/tapo-bridge/current/deploy/update.sh`. Выбор OnTapo сохраняется отдельно от папок релизов Bridge. Если новый Bridge не может использовать выбранную версию, обновление останавливается до переключения приложения. Выберите совместимую версию в панели, затем повторите обновление.
+Начиная с 0.5.0 повторно запускайте [публичный установщик](../README.ru.md#установка). Универсальное обновление сохраняет выбранную версию OnTapo и останавливается до переключения, если новый выпуск с ней несовместим.
 
 ## Изоляция
 
@@ -36,6 +30,6 @@ Open **Settings → OnTapo library** to see the running version, the Bridge vers
 
 The default mode requires confirmation. Automatic patch mode applies newer stable versions from the same major/minor series. Stable mode applies newer compatible stable releases. Both check daily and leave previous unsuccessful candidates for manual review. The version notes show the upstream tagged changelog when available and label any PyPI description as such.
 
-To upgrade from 0.2.2 or earlier, extract the new release and run its `deploy/update.sh` with the original archive and its SHA-256. The extracted script provisions the helper units. Subsequent application upgrades can use the installed updater. The selected OnTapo version is preserved. If the new Bridge cannot use it, the application upgrade stops before activation.
+Rerun the [installer](../README.md#install) to update Bridge 0.5.0 or later. The selected OnTapo version is preserved. An incompatible selection stops the upgrade before activation.
 
 The web service sends a version-only request over a group-restricted Unix socket. A separate system user installs the official SHA-256-verified wheel offline in a candidate environment, then runs `pip check` and an offline API contract test. The controller switches the environment atomically, restarts the single Bridge unit and verifies the version served by its health endpoint. Failed activation restores the prior environment. Camera credentials, the delivery queue, settings and receipts keep their existing storage. The new environment schedules camera capability discovery again. Browser sessions and open live streams can be affected by the restart.
