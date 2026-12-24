@@ -12,23 +12,24 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    container: debian:13
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install Debian 13 media and browser dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git python3 python3-venv ffmpeg chromium nodejs shellcheck
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: |
-            pyproject.toml
-            requirements-runtime.txt
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg shellcheck
-          python -m pip install -r requirements-runtime.txt '.[test,browser]'
-          python -m playwright install --with-deps --no-shell chromium
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-runtime.txt '.[test,browser]'
+          printf '%s\n' "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Check Python, frontend and deployment scripts
         run: |
           ruff check tapo_bridge tests
@@ -38,10 +39,9 @@ jobs:
           node --input-type=module --check < tapo_bridge/static/client.js
           shellcheck -x deploy/*.sh
       - name: Run unit, integration and Chromium tests
-        run: |
-          ffmpeg -version | head -n 1
-          command -v chromium || command -v google-chrome || true
-          python -m pytest -q
+        env:
+          CHROMIUM_PATH: /usr/bin/chromium
+        run: python -m pytest -q
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

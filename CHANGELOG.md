@@ -1,9 +1,13 @@
 # Release notes
 
+## 0.2.2
+
+- Run media and browser release checks on the target Debian 13 platform, using its packaged FFmpeg and Chromium.
+- This is the first published 0.2 release. It includes the web client and Bot API features below.
+
 ## 0.2.1
 
 - Package live video as fragmented MP4 within HLS. The browser test exercises actual video playback with the full Chromium distribution.
-- This is the first published 0.2 release. It includes the web client and Bot API features below.
 
 ## 0.2.0
 
