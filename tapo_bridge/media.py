@@ -18,21 +18,60 @@ class Media:
     def __init__(self, path: Path):
         self.path = path
         self.disk_lock = asyncio.Lock()
+        # Live streams run concurrently with the serial recording/export
+        # writer. Reserve their worst-case rolling-file space before starting.
+        self.live_reservations: dict[Path, int] = {}
 
     def available(self):
         return all(shutil.which(tool) for tool in TOOLS)
 
-    def usage(self):
+    def usage(self, *, except_dirs=()):
         size = 0
         for path in self.path.glob("*/*"):
+            if path.parent in except_dirs:
+                continue
             with suppress(FileNotFoundError):
                 if path.is_file():
                     size += path.stat().st_size
         return size
 
-    def budget(self, settings):
+    @staticmethod
+    def directory_usage(directory):
+        size = 0
+        for path in directory.iterdir():
+            with suppress(FileNotFoundError):
+                if path.is_file():
+                    size += path.stat().st_size
+        return size
+
+    def budget(self, settings, *, own=None):
         free = shutil.disk_usage(self.path).free
-        return min(settings.spool_mib * MIB - self.usage(), free - settings.reserve_mib * MIB)
+        # Use full reservations, not their measured unspent balances; rolling
+        # segment deletion/writing can race filesystem accounting. For the
+        # spool quota exclude the reserved directories. For physical free
+        # space retain the full reservation as a conservative margin.
+        others = {
+            directory: limit for directory, limit in self.live_reservations.items() if directory != own
+        }
+        reserved = sum(others.values())
+        return (
+            min(
+                settings.spool_mib * MIB - self.usage(except_dirs=others),
+                free - settings.reserve_mib * MIB,
+            )
+            - reserved
+        )
+
+    def reserve_live(self, directory, settings):
+        # Caller holds disk_lock, preventing a concurrent recording from
+        # allocating space based on the old budget. HLS keeps five listed
+        # segments + two old segments, an in-progress segment, init, playlist,
+        # and a temporary playlist. Reserve twelve file limits conservatively.
+        file_limit = min(12 * MIB, self.budget(settings) // 12)
+        if file_limit < 8 * MIB:
+            raise BridgeError("disk_limit")
+        self.live_reservations[directory] = 12 * file_limit
+        return file_limit
 
     def stage(self, job_id):
         return self.path / f"{job_id}.work"
@@ -103,6 +142,10 @@ class Media:
             "-nostdin",
             "-v",
             "error",
+            "-filter_threads",
+            "1",
+            "-filter_complex_threads",
+            "1",
             "-y",
             *map(str, args),
             deadline=deadline,
@@ -118,7 +161,10 @@ class Media:
         if got > expected + 3:
             raise BridgeError("media_invalid")
 
-    async def audio_layout(self, raw, pcm, settings):
+    async def audio_layout(self, raw, pcm, settings, *, own=None):
+        budget = self.budget(settings) if own is None else self.budget(settings, own=own)
+        if budget < MIB:
+            raise BridgeError("disk_limit")
         output = await run_process(
             sys.executable,
             "-m",
@@ -126,7 +172,7 @@ class Media:
             "audio",
             str(raw),
             str(pcm),
-            str(max(MIB, min(raw.stat().st_size, self.budget(settings) // 3))),
+            str(max(MIB, min(raw.stat().st_size, budget // 3))),
             deadline=300,
             capture=True,
         )
@@ -168,7 +214,7 @@ class Media:
                 "-preset",
                 "veryfast",
                 "-threads",
-                "2",
+                "1",
                 "-pix_fmt",
                 "yuv420p",
             ]
@@ -181,6 +227,8 @@ class Media:
             "file",
             "-f",
             "mpegts",
+            "-threads",
+            "1",
             "-i",
             raw,
             *audio_input,

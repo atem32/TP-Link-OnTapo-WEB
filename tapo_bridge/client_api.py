@@ -112,8 +112,13 @@ def create_client_router(access):
         if day == date.max:
             raise HTTPException(422, "archive_range")
         camera = cameras.camera(camera_id)
+        generation = service.cloud.generation
         await service.alarms.observe(camera)
+        if generation != service.cloud.generation:
+            raise BridgeError("account_changed")
         clips = await cameras.day(camera, day.isoformat())
+        if generation != service.cloud.generation:
+            raise BridgeError("account_changed")
         alarms = service.db.correlate_alarms(camera_id, clips)
         settled = time.time() - service.db.settings().settle_seconds
         approximate = False
@@ -122,8 +127,12 @@ def create_client_router(access):
         else:
             try:
                 zone = (await service.cloud.camera_time(camera)).tzinfo
-            except BridgeError:
+            except BridgeError as exc:
+                if exc.code == "account_changed":
+                    raise
                 zone, approximate = UTC, True
+        if generation != service.cloud.generation:
+            raise BridgeError("account_changed")
         midnight = datetime.combine(day, wall_time.min, zone)
         tomorrow = datetime.combine(day + timedelta(days=1), wall_time.min, zone)
         rows = []
@@ -152,7 +161,10 @@ def create_client_router(access):
     async def find_clip(camera, body, cameras, service, *, annotate=False):
         if body.day > date.today() + timedelta(days=2):
             raise HTTPException(422, "archive_range")
+        generation = service.cloud.generation
         clips = await cameras.day(camera, body.day.isoformat())
+        if generation != service.cloud.generation:
+            raise BridgeError("account_changed")
         selected = next(
             (clip for clip in reversed(clips) if int(clip.start.timestamp()) == body.start), None
         )
@@ -179,7 +191,10 @@ def create_client_router(access):
     async def archive_send(camera_id: int, body: ArchiveClip, request: Request):
         cameras, _, service = objects(request)
         camera = cameras.camera(camera_id)
+        generation = service.cloud.generation
         await service.alarms.observe(camera)
+        if generation != service.cloud.generation:
+            raise BridgeError("account_changed")
         clip = await find_clip(camera, body, cameras, service, annotate=True)
         job = service.db.manual_job(
             camera_id,

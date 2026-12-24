@@ -114,3 +114,19 @@ def test_application_release_preservation_is_transactional(broker, monkeypatch):
     module.preserve(release, "0.1.1")
     assert (release / "venv").resolve() != previous
     assert previous.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("# not configured", "http://127.0.0.1:8080/healthz"),
+        ('TAPO_BIND = "0.0.0.0"\nTAPO_PORT=8080\nTAPO_PORT = "18081"', "http://127.0.0.1:18081/healthz"),
+        ("TAPO_BIND='::'\nTAPO_PORT='8091'", "http://[::1]:8091/healthz"),
+        ('TAPO_BIND="2001:db8::4"\nTAPO_PORT="8010"', "http://[2001:db8::4]:8010/healthz"),
+    ],
+)
+def test_controller_uses_configured_listener_for_health(broker, tmp_path, content, expected):
+    module, _, _ = broker
+    env = tmp_path / "bridge.env"
+    env.write_text(content)
+    assert module.health_endpoint(env) == expected

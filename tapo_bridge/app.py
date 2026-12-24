@@ -11,7 +11,6 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -34,6 +33,7 @@ from .config import (
 )
 from .db import CAMERA_VIEW, DB, JOB_VIEW, PAGE_SIZE
 from .errors import BridgeError
+from .listener import accept_host
 from .media import Media
 from .ontapo_manager import InstallLibrary, OntapoManager, UpdatePolicy
 from .security import Admin, SecretFiles
@@ -132,6 +132,7 @@ def create_app(
     public_origin="",
     exit_on_worker_failure=False,
     allowed_hosts=None,
+    wildcard_listener=False,
 ):
     @asynccontextmanager
     async def lifespan(app):
@@ -199,16 +200,17 @@ def create_app(
     @app.middleware("http")
     async def response_headers(request, call_next):
         try:
-            try:
-                supplied_host = urlsplit("//" + request.headers.get("host", "")).hostname
-            except ValueError:
-                supplied_host = None
-            if allowed_hosts and supplied_host not in allowed_hosts:
-                return JSONResponse({"detail": "invalid_host"}, 400)
-            if (
-                request.method not in {"GET", "HEAD", "OPTIONS"}
-                and request.app.state.maintenance.exists()
+            if not accept_host(
+                request.headers,
+                allowed_hosts,
+                request.scope.get("server"),
+                wildcard_listener=wildcard_listener,
             ):
+                return JSONResponse({"detail": "invalid_host"}, 400)
+            # Several authenticated GETs refresh cameras, create viewing leases
+            # or record observations. Keep the entire API quiet across a
+            # maintenance snapshot, not only endpoints using mutation verbs.
+            if request.url.path.startswith("/api/") and request.app.state.maintenance.exists():
                 response = JSONResponse({"detail": "maintenance"}, 503)
             else:
                 response = await call_next(request)

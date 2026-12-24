@@ -62,23 +62,33 @@ class Admin:
     def __init__(self, vault):
         self.vault = vault
         self.sessions = {}
+        self.authenticated_generation = None
         self.failures = 0
         self.next_login = 0.0
 
     def check_password(self, password):
+        self.authenticated_generation = None
         record = self.vault.read("admin")
         if not record:
             return False
         digest = password_digest(password, base64.b64decode(record["salt"]))
-        return hmac.compare_digest(digest, base64.b64decode(record["digest"]))
+        if not hmac.compare_digest(digest, base64.b64decode(record["digest"])):
+            return False
+        # The CLI creates a new random salt on every password change. Bind
+        # issued sessions to the exact credential that was just verified.
+        self.authenticated_generation = record["salt"]
+        return True
 
     def issue(self):
         now = time.monotonic()
-        self.sessions = {key: end for key, end in self.sessions.items() if end > now}
+        if self.authenticated_generation is None:
+            raise RuntimeError("administrator authentication required")
+        self.sessions = {key: value for key, value in self.sessions.items() if value[0] > now}
         if len(self.sessions) >= 32:
             self.sessions.pop(next(iter(self.sessions)))
         token = secrets.token_urlsafe(32)
-        self.sessions[self.key(token)] = now + 12 * 3600
+        self.sessions[self.key(token)] = (now + 12 * 3600, self.authenticated_generation)
+        self.authenticated_generation = None
         return token
 
     @staticmethod
@@ -86,7 +96,16 @@ class Admin:
         return hashlib.sha256(token.encode()).digest()
 
     def valid(self, token):
-        return bool(token and self.sessions.get(self.key(token), 0) > time.monotonic())
+        if not token:
+            return False
+        key = self.key(token)
+        session = self.sessions.get(key)
+        if session is None:
+            return False
+        if session[0] > time.monotonic() and (self.vault.read("admin") or {}).get("salt") == session[1]:
+            return True
+        self.sessions.pop(key, None)
+        return False
 
     def revoke(self, token):
         if token:

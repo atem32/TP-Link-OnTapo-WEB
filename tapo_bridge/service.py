@@ -46,6 +46,12 @@ class Service:
                 parts = self.db.parts(int(path.name))
                 if not parts or all(p["state"] == "sent" for p in parts):
                     self.media.clean(int(path.name))
+                else:
+                    # Confirmed parts are no longer needed for retry. Free
+                    # them even when a later part remains pending/uncertain.
+                    for part in parts:
+                        if part["state"] == "sent":
+                            self.remove_sent_part(path / f"part-{part['number']:03d}.mp4")
 
     def start(self):
         self.db.recover()
@@ -57,6 +63,15 @@ class Service:
         ]
         self.db.event("INFO", "service_started")
 
+    @staticmethod
+    def remove_sent_part(path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            # SQLite already records successful delivery. The next sweep
+            # retries the local cleanup; do not resend to recover disk space.
+            pass
+
     async def stop(self):
         for task in self.tasks:
             task.cancel()
@@ -65,6 +80,10 @@ class Service:
     def wake(self, *, discover=False, camera=None):
         if discover:
             self.discover_after = 0
+            self.discovery_attempts = 0
+            self.poll_after.clear()
+            self.poll_failures.clear()
+            self.zones.clear()
         if camera is not None:
             self.zones.pop(camera, None)
             self.poll_after.pop(camera, None)
@@ -81,6 +100,8 @@ class Service:
             try:
                 count = await self.cloud.discover()
             except BridgeError as exc:
+                if exc.code == "account_changed":
+                    raise
                 self.discovery_attempts += 1
                 self.discover_after = now + backoff(
                     self.discovery_attempts, self.db.settings(), exc.retry_after
@@ -96,17 +117,25 @@ class Service:
         if camera["timezone"]:
             return ZoneInfo(camera["timezone"])
         cached = self.zones.get(camera["id"])
-        if cached and cached[0] > now and cached[2] == camera["host"]:
+        generation = self.cloud.generation
+        if cached and cached[0] > now and cached[2:] == (camera["host"], generation):
             return cached[1]
         zone = (await self.cloud.camera_time(camera)).tzinfo
-        self.zones[camera["id"]] = (now + 900, zone, camera["host"])
+        if generation != self.cloud.generation:
+            raise BridgeError("account_changed")
+        self.zones[camera["id"]] = (now + 900, zone, camera["host"], generation)
         return zone
 
     async def poll_camera(self, camera, settings):
         now = int(self.clock())
         key, revision = camera["id"], camera["revision"]
+        generation = self.cloud.generation
         await self.alarms.observe(camera)
+        if generation != self.cloud.generation:
+            raise BridgeError("account_changed")
         zone = await self.camera_zone(camera, now)
+        if generation != self.cloud.generation:
+            raise BridgeError("account_changed")
         today = datetime.fromtimestamp(now, zone).date()
         yesterday = today - timedelta(days=1)
         activation = camera["activation"]
@@ -125,6 +154,8 @@ class Service:
         for day in sorted(days, reverse=True):
             day_key = day.isoformat()
             clips = await self.cloud.search(camera, day_key)
+            if generation != self.cloud.generation:
+                raise BridgeError("account_changed")
             indexed.extend(clips)
             scan_time = int(self.clock())
             settled = self.db.scan(
@@ -148,6 +179,7 @@ class Service:
         await self.cloud.expire_mfa()
         if not self.cloud.usable:
             return
+        generation = self.cloud.generation
         settings = self.db.settings()
         cameras = self.db.all("SELECT * FROM cameras WHERE present=1 AND enabled=1 ORDER BY id")
         throttle = asyncio.Semaphore(4)
@@ -163,11 +195,20 @@ class Service:
             if self.poll_after.get(key, 0) > self.clock():
                 return
             async with throttle:
+                if generation != self.cloud.generation or not self.cloud.usable:
+                    return
+                current = self.db.camera(key)
+                if not current or not current["present"] or current["revision"] != camera["revision"]:
+                    return
                 try:
                     await self.poll_camera(camera, settings)
+                    if generation != self.cloud.generation:
+                        return
                     self.poll_failures.pop(key, None)
                     self.poll_after.pop(key, None)
                 except BridgeError as exc:
+                    if exc.code == "account_changed" or generation != self.cloud.generation:
+                        return
                     count = self.poll_failures.get(key, 0) + 1
                     self.poll_failures[key] = count
                     self.poll_after[key] = self.clock() + max(
@@ -355,6 +396,8 @@ class Service:
             if complete:
                 self.media.clean(job["id"])
                 self.db.event("INFO", "video_sent", job["camera_id"], job["id"])
+            else:
+                self.remove_sent_part(path)
         return True
 
     def retry_job(self, job_id):

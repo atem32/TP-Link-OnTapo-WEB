@@ -42,7 +42,7 @@ class InstallLibrary(Input):
 def allows_python(specifier):
     try:
         return not specifier or ".".join(map(str, sys.version_info[:3])) in SpecifierSet(specifier)
-    except InvalidSpecifier:
+    except (InvalidSpecifier, TypeError):
         return False
 
 
@@ -122,6 +122,8 @@ def release_notes(text, installed, selected):
 
 def dependency_conflicts(requirements):
     conflicts = []
+    if requirements is not None and not isinstance(requirements, list):
+        return ["metadata"]
     for value in requirements or []:
         try:
             requirement = Requirement(value)
@@ -158,8 +160,18 @@ class OntapoManager:
 
     def stored(self, name, default):
         try:
-            data = (self.audit / f"{name}.json").read_bytes()
-            return json.loads(data) if len(data) <= index.MAX_METADATA else default
+            with (self.audit / f"{name}.json").open("rb") as handle:
+                data = handle.read(index.MAX_METADATA + 1)
+            if len(data) > index.MAX_METADATA:
+                return default
+            parsed = json.loads(data)
+            if name == "history":
+                return (
+                    [item for item in parsed if isinstance(item, dict)]
+                    if isinstance(parsed, list)
+                    else default
+                )
+            return parsed if isinstance(parsed, dict) else default
         except (OSError, ValueError):
             return default
 

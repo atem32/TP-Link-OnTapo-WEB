@@ -72,13 +72,19 @@ def mapping(payload):
 
 
 def catalog():
-    return mapping(read_official(INDEX, "pypi.org", accept="application/vnd.pypi.simple.v1+json"))
+    data = mapping(read_official(INDEX, "pypi.org", accept="application/vnd.pypi.simple.v1+json"))
+    if not isinstance(data.get("files"), list) or not isinstance(data.get("versions", []), list):
+        raise IndexErrorCode("ontapo_index_unavailable")
+    return data
 
 
 def release(version):
     if not canonical_version(version):
         raise IndexErrorCode("ontapo_invalid_version")
-    return mapping(read_official(f"{PACKAGE}/{quote(version, safe='')}/json", "pypi.org"))
+    data = mapping(read_official(f"{PACKAGE}/{quote(version, safe='')}/json", "pypi.org"))
+    if not isinstance(data.get("info"), dict) or not isinstance(data.get("urls"), list):
+        raise IndexErrorCode("ontapo_index_unavailable")
+    return data
 
 
 def wheel_filename(version, filename):
@@ -90,13 +96,16 @@ def wheel_filename(version, filename):
 
 def artifact(version, metadata):
     info, urls = metadata.get("info", {}), metadata.get("urls", [])
-    if info.get("name", "").lower() != "ontapo" or info.get("version") != version:
+    if not isinstance(info, dict) or not isinstance(urls, list):
+        raise IndexErrorCode("ontapo_index_unavailable")
+    if str(info.get("name", "")).lower() != "ontapo" or info.get("version") != version:
         raise IndexErrorCode("ontapo_release_missing")
     for item in urls:
         if not isinstance(item, dict):
             continue
         filename = item.get("filename")
-        digest = (item.get("digests") or {}).get("sha256", "")
+        digests = item.get("digests")
+        digest = digests.get("sha256") if isinstance(digests, dict) else None
         if item.get("yanked") or not wheel_filename(version, filename):
             continue
         if not isinstance(digest, str) or not DIGEST.fullmatch(digest):

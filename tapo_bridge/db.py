@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .alarms import AlarmInterval, intervals, matches
 from .config import CameraConfig, Settings
+from .errors import BridgeError
 
 log = logging.getLogger("tapo_bridge")
 PAGE_SIZE = 50
@@ -184,11 +185,32 @@ class DB:
         with self.transaction():
             if self.one("SELECT 1 FROM delivered WHERE camera_id=? AND start=?", (camera_id, start)):
                 return None
-            self.conn.execute(
-                """INSERT INTO jobs(camera_id,start,end,video_type,updated,manual) VALUES (?,?,?,?,?,1)
-                   ON CONFLICT(camera_id,start) DO UPDATE SET manual=1""",
-                (camera_id, start, end, video_type, now),
+            previous = self.one(
+                "SELECT id,end,video_type,state FROM jobs WHERE camera_id=? AND start=?",
+                (camera_id, start),
             )
+            if previous and (previous["end"], previous["video_type"]) != (end, video_type):
+                # A previously indexed recording may have grown. Explicitly
+                # selecting its new settled extent must not silently enqueue
+                # the older, shorter version. Never replace a job with active
+                # or previously prepared parts: its delivery may be in flight.
+                if (
+                    end < previous["end"]
+                    or previous["state"] not in {"pending", "retry", "failed", "oversize"}
+                    or self.parts(previous["id"])
+                ):
+                    raise BridgeError("archive_clip_changed")
+                self.conn.execute(
+                    """UPDATE jobs SET end=?,video_type=?,state='pending',attempts=0,next_at=0,
+                       updated=?,error=NULL,bytes=NULL,manual=1 WHERE id=?""",
+                    (end, video_type, now, previous["id"]),
+                )
+            else:
+                self.conn.execute(
+                    """INSERT INTO jobs(camera_id,start,end,video_type,updated,manual) VALUES (?,?,?,?,?,1)
+                       ON CONFLICT(camera_id,start) DO UPDATE SET manual=1""",
+                    (camera_id, start, end, video_type, now),
+                )
             return self.one(
                 "SELECT id,state FROM jobs WHERE camera_id=? AND start=?", (camera_id, start)
             )

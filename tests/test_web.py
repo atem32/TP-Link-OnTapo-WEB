@@ -94,3 +94,14 @@ async def test_settings_api_and_maintenance(client, tmp_path):
     assert (await client.get("/api/logs?level=ERROR")).json() == []
     (tmp_path / ".maintenance").touch()
     assert (await client.put("/api/settings", json=settings, headers=HEADERS)).status_code == 503
+
+
+async def test_cli_password_change_invalidates_existing_session(client, tmp_path):
+    assert (await login(client)).status_code == 200
+    store_admin(SecretFiles(tmp_path / "secrets"), "rotated disposable password")
+    assert (await client.get("/api/overview")).status_code == 401
+    assert (
+        await client.post(
+            "/api/login", json={"password": "rotated disposable password"}, headers=HEADERS
+        )
+    ).status_code == 200
