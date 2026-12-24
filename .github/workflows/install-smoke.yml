@@ -39,16 +39,16 @@ jobs:
           python -m pip install build==1.6.1
           python deploy/build_release.py --out "$RUNNER_TEMP/tapo-release"
           (cd "$RUNNER_TEMP/tapo-release" && sha256sum --strict -c SHA256SUMS && sha256sum --strict -c install.sh.sha256)
-      - name: Stage the unmodified previously released 0.5.1 source
+      - name: Stage the unmodified previously released 0.5.2 source
         if: matrix.scenario == 'upgrade'
         run: |
           set -Eeuo pipefail
-          baseline=f146636f88c356e380b96237d04e9feb5982c7d8
-          [[ $(git rev-parse 'refs/tags/v0.5.1^{commit}') == "$baseline" ]]
+          baseline=523b849b219b05e4cb44d0b89271ea2ec4e76008
+          [[ $(git rev-parse 'refs/tags/v0.5.2^{commit}') == "$baseline" ]]
           dir="$RUNNER_TEMP/tapo-baseline"; mkdir -m 700 "$dir"
-          git show "$baseline:deploy/install.sh" > "$dir/install-051.sh"
-          git archive --prefix=tapo-cloud-bridge-v0.5.1/ "$baseline" | gzip -n > "$dir/tapo-cloud-bridge-v0.5.1.tar.gz"
-          (cd "$dir" && sha256sum tapo-cloud-bridge-v0.5.1.tar.gz install-051.sh > BASELINE-SHA256SUMS)
+          git show "$baseline:deploy/install.sh" > "$dir/install-052.sh"
+          git archive --prefix=tapo-cloud-bridge-v0.5.2/ "$baseline" | gzip -n > "$dir/tapo-cloud-bridge-v0.5.2.tar.gz"
+          (cd "$dir" && sha256sum tapo-cloud-bridge-v0.5.2.tar.gz install-052.sh > BASELINE-SHA256SUMS)
       - name: Boot Debian 13 and exercise the shipped installer
         env:
           SCENARIO: ${{ matrix.scenario }}

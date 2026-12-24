@@ -662,8 +662,13 @@ export function cameraClient(ui) {
         const bot = await api("telegram/me", "POST");
         output.textContent = [bot.first_name, bot.username ? `@${bot.username}` : "", bot.id].filter(Boolean).join(" · ");
       } else if (name === "ui-api-video") {
-        await api("telegram/test-video", "POST");
-        toast("testOk");
+        const result = await api("telegram/test-video", "POST");
+        if (!result.ok) {
+          const failed = (result.recipients || []).filter((item) => !item.ok);
+          toast(`${t("telegramTestPartial")} ${failed.map((item) => item.chat_id + ": " + t(item.error)).join("; ")}`, true);
+        } else {
+          toast("testOk");
+        }
       } else if (name === "ui-api-logout") {
         if (!confirm(t("apiLogoutConfirm"))) return;
         try {

@@ -133,10 +133,10 @@ async def test_settings_api_preview_auth_confirmation_history_and_socket(tmp_pat
                 assert summary["installed"] == "0.1.0" and summary["mode"] == "manual"
                 assert summary["history"][0]["state"] == "rolled_back"
                 assert summary["helper"]
-                result = (await client.get("/api/ontapo/releases")).json()
+                result = (await client.get("/api/ontapo/releases", headers=HEADERS)).json()
                 assert result["available"] == "0.2.0"
                 assert result["releases"][-1]["eligible"] is False
-                notes = (await client.get("/api/ontapo/notes?version=0.1.1")).json()
+                notes = (await client.get("/api/ontapo/notes?version=0.1.1", headers=HEADERS)).json()
                 assert "A known fix" in notes["notes"] and notes["eligible"]
                 assert notes["compare"].endswith("v0.1.0...v0.1.1")
                 assert (

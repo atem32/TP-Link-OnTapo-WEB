@@ -1,6 +1,7 @@
 import asyncio
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import signal
@@ -16,8 +17,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, StrictBool
 
+from .bridge_update import BridgeUpdateAction, BridgeUpdateManager
 from .cameras import Cameras
 from .client_api import create_client_router
 from .cloud import Cloud
@@ -30,13 +32,15 @@ from .config import (
     TelegramAPI,
     TelegramConfig,
     private_dir,
+    routes,
+    split_chat_ids,
 )
 from .db import CAMERA_VIEW, DB, JOB_VIEW, PAGE_SIZE
 from .errors import BridgeError
-from .listener import accept_host
+from .listener import accept_host, parse_public_origin
 from .media import Media
 from .ontapo_manager import InstallLibrary, OntapoManager, UpdatePolicy
-from .security import Admin, SecretFiles
+from .security import Admin, AdminPasswordInvalid, AdminSessionInvalid, SecretFiles
 from .service import Service
 from .telegram import LOCAL_MAX, Telegram, local_address
 from .viewing import Viewing
@@ -54,12 +58,33 @@ STATES = Literal[
     "oversize",
     "uncertain",
     "discarded",
+    "held",
 ]
 LEVELS = Literal["INFO", "WARNING", "ERROR"]
 
 
 class Password(Input):
     password: Annotated[SecretStr, Field(min_length=1, max_length=256)]
+
+
+CurrentPassword = Annotated[SecretStr, Field(min_length=1, max_length=256)]
+NewPassword = Annotated[SecretStr, Field(min_length=14, max_length=256)]
+
+
+class AdminLogin(Input):
+    password: CurrentPassword | None = None
+
+
+class AdminPasswordChange(Input):
+    current_password: CurrentPassword
+    new_password: NewPassword
+
+
+class AdminAccessChange(Input):
+    require_password: StrictBool
+    confirmed: StrictBool
+    current_password: CurrentPassword
+    new_password: NewPassword | None = None
 
 
 class Login(Password):
@@ -82,6 +107,7 @@ class Backfill(Input):
 
 class Resolution(Input):
     action: Literal["received", "resend"]
+    recipient_id: int | None = Field(None, gt=0)
 
 
 class BodyLimit:
@@ -146,9 +172,13 @@ def create_app(
             cloud = cloud_factory(vault, db)
             telegram = telegram_factory()
             service = Service(db, vault, cloud, telegram, Media(private_dir(state / "spool")))
+            # Import/pin existing recipients against the current verified
+            # credential before the first API request can change it.
+            service.refresh_routes()
             app.state.service = service
             on_tapo = OntapoManager(db)
             app.state.ontapo = on_tapo
+            app.state.bridge_update = BridgeUpdateManager()
             db.record_ontapo_environment(on_tapo.installed)
             cameras = Cameras(service)
             viewing = Viewing(service, cameras)
@@ -235,6 +265,13 @@ def create_app(
         allowed = {
             "email",
             "password",
+            "current_password",
+            "new_password",
+            "require_password",
+            "confirmed",
+            "action",
+            "version",
+            "recipient_id",
             "token",
             "chat_id",
             "topic_id",
@@ -254,14 +291,31 @@ def create_app(
         status = 429 if exc.code in {"login_cooldown", "discovery_cooldown", "test_cooldown"} else 400
         return JSONResponse({"detail": exc.code}, status)
 
-    def verify_mutation(request: Request):
-        if request.headers.get("x-tapo-request") != "1":
-            raise HTTPException(403, "csrf")
-        expected = public_origin or f"{request.url.scheme}://{request.headers.get('host', '')}"
+    def verify_site(request: Request):
+        # Even a same-site sibling origin must not drive authenticated API
+        # requests (or native media loads) with the browser's Strict cookie.
+        # Missing Fetch Metadata is supported for non-browser clients, but
+        # any supplied Origin must match this exact browser origin.
+        origins = request.headers.getlist("origin")
+        sites = request.headers.getlist("sec-fetch-site")
+        try:
+            expected = (
+                public_origin
+                or parse_public_origin(f"{request.url.scheme}://{request.headers.get('host', '')}")[0]
+            )
+        except ValueError:
+            raise HTTPException(403, "csrf") from None
         if (
-            request.headers.get("origin", expected) != expected
-            or request.headers.get("sec-fetch-site") == "cross-site"
+            len(origins) > 1
+            or (origins and origins[0] != expected)
+            or len(sites) > 1
+            or (sites and sites[0] not in {"same-origin", "none"})
         ):
+            raise HTTPException(403, "csrf")
+
+    def verify_mutation(request: Request):
+        verify_site(request)
+        if request.headers.getlist("x-tapo-request") != ["1"]:
             raise HTTPException(403, "csrf")
         if (
             request.headers.get("content-length", "").isdigit()
@@ -272,10 +326,37 @@ def create_app(
     def get_service(request: Request):
         return request.app.state.service
 
+    # These GET endpoints may perform camera IO, cache mutations, database
+    # updates or extend processing leases. A CSRF check is necessary even
+    # with a password and a SameSite cookie.
+    effectful_gets = {
+        "/api/cameras/{camera_id}/profile",
+        "/api/archive/{camera_id}/dates",
+        "/api/archive/{camera_id}/clips",
+        "/api/viewing/assets/{key}",
+        "/api/ontapo/releases",
+        "/api/ontapo/notes",
+        "/api/bridge/update",
+    }
+    # Native video/audio players and browser downloads cannot always attach
+    # the JSON request header. They still require the current same-site
+    # session, exact Host/Origin checks and opaque server-generated keys.
+    native_media = {"/api/live/view/{key}/{filename}", "/api/viewing/assets/{key}/file"}
+
     async def authorize(request: Request):
-        if not request.app.state.admin.valid(request.cookies.get(COOKIE)):
+        verify_site(request)
+        admin = request.app.state.admin
+        token = request.cookies.get(COOKIE)
+        record = admin.record()
+        if not admin.valid_for(token, record):
+            admin.revoke(token)
             raise HTTPException(401, "admin_required")
-        if request.method not in {"GET", "HEAD"}:
+        route = getattr(request.scope.get("route"), "path", "")
+        if (
+            request.method not in {"GET", "HEAD"}
+            or route in effectful_gets
+            or (not record.require_password and route not in native_media)
+        ):
             verify_mutation(request)
 
     access = [Depends(authorize)]
@@ -313,30 +394,103 @@ def create_app(
             headers={"X-Tapo-OnTapo": request.app.state.ontapo.installed},
         )
 
+    def admin_throttle(admin):
+        if time.monotonic() < admin.next_login:
+            raise HTTPException(429, "admin_cooldown")
+
+    def admin_rejected(admin, service, *, status_code):
+        admin.failures += 1
+        admin.next_login = time.monotonic() + min(60, 2 ** min(admin.failures - 1, 6))
+        if admin.failures in {1, 4, 8} or admin.failures % 32 == 0:
+            service.db.event("WARNING", "admin_login_rejected")
+        raise HTTPException(status_code, "admin_invalid")
+
+    def admin_verified(admin):
+        admin.failures = 0
+        admin.next_login = 0
+
+    def issue_admin_cookie(response, admin, record, *, invalidate=False):
+        try:
+            token = admin.issue(record, invalidate=invalidate)
+        except AdminSessionInvalid:
+            raise HTTPException(401, "admin_required") from None
+        response.set_cookie(
+            COOKIE,
+            token,
+            httponly=True,
+            secure=secure_cookie,
+            samesite="strict",
+            max_age=43200,
+            path="/",
+        )
+
+    @app.get("/api/auth", dependencies=[Depends(verify_mutation)])
+    async def auth_status(request: Request):
+        # A non-sensitive status used to choose the login flow. Never grant a
+        # session on GET (including in passwordless mode).
+        return request.app.state.admin.status(request.cookies.get(COOKIE))
+
     @app.post("/api/login", dependencies=[Depends(verify_mutation)])
-    async def login(body: Password, request: Request, response: Response, service=Depends(get_service)):
+    async def login(
+        body: AdminLogin, request: Request, response: Response, service=Depends(get_service)
+    ):
         admin = request.app.state.admin
         async with request.app.state.admin_lock:
-            if time.monotonic() < admin.next_login:
-                raise HTTPException(429, "admin_cooldown")
-            if not await asyncio.to_thread(admin.check_password, body.password.get_secret_value()):
-                admin.failures += 1
-                admin.next_login = time.monotonic() + min(60, 2 ** min(admin.failures - 1, 6))
-                if admin.failures in {1, 4, 8} or admin.failures % 32 == 0:
-                    service.db.event("WARNING", "admin_login_rejected")
-                raise HTTPException(401, "admin_invalid")
-            admin.failures = 0
+            password = body.password.get_secret_value() if body.password is not None else None
+            if password is not None:
+                admin_throttle(admin)
+            try:
+                record = await asyncio.to_thread(admin.authenticate, password)
+            except AdminPasswordInvalid:
+                if password is None:
+                    # An ordinary bootstrap probes passwordless mode without
+                    # consuming the retained-password verification budget.
+                    raise HTTPException(401, "admin_required") from None
+                admin_rejected(admin, service, status_code=401)
+            if password is not None:
+                admin_verified(admin)
             admin.revoke(request.cookies.get(COOKIE))
-            response.set_cookie(
-                COOKIE,
-                admin.issue(),
-                httponly=True,
-                secure=secure_cookie,
-                samesite="strict",
-                max_age=43200,
-                path="/",
-            )
-            return {"ok": True}
+            issue_admin_cookie(response, admin, record)
+        return {"ok": True}
+
+    async def change_admin(request, response, service, body, *, require_password=None):
+        admin = request.app.state.admin
+        async with request.app.state.admin_lock:
+            admin_throttle(admin)
+            try:
+                record = await asyncio.to_thread(
+                    admin.change,
+                    request.cookies.get(COOKIE),
+                    body.current_password.get_secret_value(),
+                    body.new_password.get_secret_value() if body.new_password is not None else None,
+                    require_password,
+                )
+            except AdminSessionInvalid:
+                raise HTTPException(401, "admin_required") from None
+            except AdminPasswordInvalid:
+                # The existing session remains valid after a mistaken current
+                # password; do not throw the browser back to the login page.
+                admin_rejected(admin, service, status_code=403)
+            admin_verified(admin)
+            issue_admin_cookie(response, admin, record, invalidate=True)
+            service.db.event("INFO", "admin_security_changed")
+        return {"require_password": record.require_password, "authenticated": True}
+
+    @app.put("/api/admin/password", dependencies=access)
+    async def admin_password(
+        body: AdminPasswordChange, request: Request, response: Response, service=Depends(get_service)
+    ):
+        return await change_admin(request, response, service, body)
+
+    @app.put("/api/admin/access", dependencies=access)
+    async def admin_access(
+        body: AdminAccessChange, request: Request, response: Response, service=Depends(get_service)
+    ):
+        if not body.confirmed or (not body.require_password and body.new_password is not None):
+            raise HTTPException(422, "invalid_input")
+        return await change_admin(
+            request, response, service, body, require_password=body.require_password
+        )
 
     @app.post("/api/logout", dependencies=access)
     async def logout(request: Request, response: Response):
@@ -374,8 +528,13 @@ def create_app(
 
     @app.put("/api/cameras/{camera_id}", dependencies=access)
     async def camera(camera_id: int, config: CameraConfig, service=Depends(get_service)):
-        if not service.db.configure_camera(camera_id, config, int(service.clock())):
-            raise HTTPException(404, "not_found")
+        if service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        async with service.telegram_lock:
+            service.refresh_routes()
+            if not service.db.configure_camera(camera_id, config, int(service.clock())):
+                raise HTTPException(404, "not_found")
+            service.refresh_routes()
         service.wake(camera=camera_id)
         return service.db.one(CAMERA_VIEW + " WHERE c.id=?", (camera_id,))
 
@@ -424,6 +583,24 @@ def create_app(
         request.app.state.service.db.event("INFO", "ontapo_update_requested")
         return result
 
+    @app.get("/api/bridge/update", dependencies=access)
+    async def bridge_update_status(request: Request):
+        return await request.app.state.bridge_update.request({"action": "status"})
+
+    @app.post("/api/bridge/update/check", dependencies=access)
+    async def bridge_update_check(request: Request):
+        return await request.app.state.bridge_update.request({"action": "check"})
+
+    @app.post("/api/bridge/update/action", status_code=202, dependencies=access)
+    async def bridge_update_action(body: BridgeUpdateAction, request: Request):
+        if not body.confirmed:
+            raise HTTPException(422, "invalid_input")
+        # No password is passed to the broker; the existing authenticated or
+        # deliberately passwordless browser session and CSRF check authorize
+        # this narrow operation. The root broker independently validates and
+        # selects only an official/trusted release and consumes its nonce.
+        return await request.app.state.bridge_update.request(body.model_dump())
+
     @app.get("/api/settings", dependencies=access)
     async def get_settings(service=Depends(get_service)):
         return service.db.settings()
@@ -434,33 +611,124 @@ def create_app(
         service.wake()
         return body
 
+    def token_digest(token):
+        return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
+
+    def read_telegram_token(service):
+        try:
+            token = service.vault.read("telegram")
+            return token if isinstance(token, str) and token else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def valid_telegram_token(service):
+        token = read_telegram_token(service)
+        if not token_digest(token):
+            return None
+        stored = service.db.one("SELECT value FROM config WHERE key='telegram_route_token'")
+        try:
+            if stored and json.loads(stored["value"]) != token_digest(token):
+                # A crash while replacing the token/configuration must not send
+                # any messages with the wrong credential.
+                return None
+        except (ValueError, TypeError):
+            return None
+        return token
+
     @app.get("/api/telegram", dependencies=access)
     async def get_telegram(service=Depends(get_service)):
+        try:
+            route = service.db.get("telegram_route", {})
+            if not isinstance(route, dict):
+                route = {}
+        except (ValueError, TypeError):
+            route = {}
         return {
             "caption_language": "ru",
-            **service.db.get("telegram_route", {}),
-            "has_token": bool(service.vault.read("telegram")),
+            **{key: route[key] for key in ("chat_id", "topic_id", "caption_language") if key in route},
+            "has_token": valid_telegram_token(service) is not None,
         }
 
     @app.put("/api/telegram", dependencies=access)
     async def configure_telegram(body: TelegramConfig, service=Depends(get_service)):
-        if body.clear_token:
-            service.vault.remove("telegram")
-        elif body.token:
-            service.vault.write("telegram", body.token.get_secret_value())
-        previous = service.db.get("telegram_route", {})
-        service.db.put(
-            "telegram_route",
-            {
+        if service.telegram_lock.locked():
+            raise BridgeError("telegram_switch_busy")
+        async with service.telegram_lock:
+            service.refresh_routes()
+            try:
+                previous = service.db.get("telegram_route", {})
+                if not isinstance(previous, dict):
+                    previous = {}
+            except (ValueError, TypeError):
+                previous = {}
+            old_token = read_telegram_token(service)
+            intended = (
+                None if body.clear_token else body.token.get_secret_value() if body.token else old_token
+            )
+            route = {
                 "chat_id": body.chat_id,
                 "topic_id": body.topic_id,
                 "caption_language": body.caption_language or previous.get("caption_language", "ru"),
-            },
-        )
-        service.telegram_after = 0
-        service.db.put("telegram_after", 0)
+            }
+            values = {
+                "telegram_route": route,
+                "telegram_route_token": token_digest(intended),
+                "telegram_after": 0,
+            }
+            if len(split_chat_ids(body.chat_id)) > 1:
+                # The older runtime cannot understand this route or its
+                # recipient receipts. Never silently activate it on rollback.
+                values["telegram_multi_route_used"] = True
+            with service.db.transaction():
+                service.db.conn.executemany(
+                    "INSERT INTO config VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [(key, json.dumps(value)) for key, value in values.items()],
+                )
+            # Publish the intended route+digest before replacing the separate
+            # secret file. A crash or write failure leaves a detectable
+            # mismatch, not a combination of a new bot and an old route.
+            if body.clear_token:
+                service.vault.remove("telegram")
+            elif body.token:
+                service.vault.write("telegram", intended)
+            service.telegram_after = 0
+            service.refresh_routes()
         service.wake()
         return await get_telegram(service)
+
+    async def test_recipients(service, route, send):
+        # Direct, explicitly requested connectivity tests are not queued
+        # recordings. Report each result, never automatically retry an
+        # ambiguous or partially delivered test.
+        try:
+            targets = routes(route.get("chat_id"), route.get("topic_id"))
+        except ValueError:
+            raise BridgeError("telegram_invalid_chat_ids") from None
+        if not targets:
+            raise BridgeError("telegram_not_configured")
+        results = []
+        throttle = False
+        for chat, topic in targets:
+            if throttle:
+                results.append({"chat_id": chat, "ok": False, "error": "telegram_rate_limit"})
+                continue
+            try:
+                await send(chat, topic)
+            except BridgeError as exc:
+                if exc.code == "telegram_rate_limit":
+                    throttle = True
+                    service.telegram_after = max(
+                        service.telegram_after, int(service.clock() + max(1, exc.retry_after)) + 1
+                    )
+                    service.db.put("telegram_after", service.telegram_after)
+                if len(targets) == 1:
+                    raise
+                results.append({"chat_id": chat, "ok": False, "error": exc.code})
+            else:
+                results.append({"chat_id": chat, "ok": True})
+        if len(results) == 1:
+            return {"ok": True}
+        return {"ok": all(result["ok"] for result in results), "recipients": results}
 
     @app.post("/api/telegram/test", dependencies=access)
     async def test_telegram(
@@ -468,24 +736,31 @@ def create_app(
     ):
         if time.monotonic() < request.app.state.test_after:
             raise HTTPException(429, "test_cooldown")
-        token, route = service.vault.read("telegram"), service.db.get("telegram_route", {})
-        if not token or not route.get("chat_id"):
-            raise HTTPException(400, "telegram_not_configured")
-        request.app.state.test_after = time.monotonic() + 10
-        text = (
-            "Tapo Cloud Bridge · Проверка подключения"
-            if language == "ru"
-            else "Tapo Cloud Bridge · Connection test"
-        )
-        config = service.api_config()
-        if config["paused"] or service.telegram_lock.locked():
+        if service.telegram_lock.locked():
             raise BridgeError("telegram_switch_busy")
         async with service.telegram_lock:
-            await service.telegram.test(
-                token, route["chat_id"], route.get("topic_id"), text, base=service.telegram_base(config)
+            token, route = valid_telegram_token(service), service.db.get("telegram_route", {})
+            if not token or not route.get("chat_id"):
+                raise HTTPException(400, "telegram_not_configured")
+            config = service.api_config()
+            if config["paused"]:
+                raise BridgeError("telegram_switch_busy")
+            request.app.state.test_after = time.monotonic() + 10
+            text = (
+                "Tapo Cloud Bridge · Проверка подключения"
+                if language == "ru"
+                else "Tapo Cloud Bridge · Connection test"
             )
-        service.db.event("INFO", "telegram_test_sent")
-        return {"ok": True}
+
+            async def send(chat, topic):
+                await service.telegram.test(token, chat, topic, text, base=service.telegram_base(config))
+
+            result = await test_recipients(service, route, send)
+        service.db.event(
+            "INFO" if result["ok"] else "WARNING",
+            "telegram_test_sent" if result["ok"] else "telegram_test_partial",
+        )
+        return result
 
     @app.get("/api/telegram/api", dependencies=access)
     async def telegram_api(service=Depends(get_service)):
@@ -525,25 +800,27 @@ def create_app(
 
     @app.post("/api/telegram/me", dependencies=access)
     async def telegram_me(service=Depends(get_service)):
-        token = service.vault.read("telegram")
-        if not token:
-            raise BridgeError("telegram_not_configured")
-        config = service.api_config()
-        if config["paused"] or service.telegram_lock.locked():
+        if service.telegram_lock.locked():
             raise BridgeError("telegram_switch_busy")
         async with service.telegram_lock:
+            token = valid_telegram_token(service)
+            if not token:
+                raise BridgeError("telegram_not_configured")
+            config = service.api_config()
+            if config["paused"]:
+                raise BridgeError("telegram_switch_busy")
             return await service.telegram.identify(token, service.telegram_base(config))
 
     @app.post("/api/telegram/logout-api", dependencies=access)
     async def telegram_logout_api(body: TelegramAPI, service=Depends(get_service)):
-        token = service.vault.read("telegram")
-        if not token:
-            raise BridgeError("telegram_not_configured")
         if not body.confirmed:
             raise BridgeError("telegram_switch_confirmation")
         if service.telegram_lock.locked():
             raise BridgeError("telegram_switch_busy")
         async with service.telegram_lock:
+            token = valid_telegram_token(service)
+            if not token:
+                raise BridgeError("telegram_not_configured")
             config = service.api_config()
             service.db.put("telegram_api", {**config, "paused": True})
             await service.telegram.logout(token, service.telegram_base(config))
@@ -552,16 +829,18 @@ def create_app(
 
     @app.post("/api/telegram/test-video", dependencies=access)
     async def telegram_test_video(service=Depends(get_service)):
-        route = service.db.get("telegram_route", {})
-        token = service.vault.read("telegram")
-        if not token or not route.get("chat_id"):
-            raise BridgeError("telegram_not_configured")
-        config = service.api_config()
-        if config["paused"] or service.telegram_lock.locked():
+        if service.telegram_lock.locked():
             raise BridgeError("telegram_switch_busy")
         if service.media.disk_lock.locked():
             raise BridgeError("viewing_busy")
         async with service.telegram_lock, service.media.disk_lock:
+            route = service.db.get("telegram_route", {})
+            token = valid_telegram_token(service)
+            if not token or not route.get("chat_id"):
+                raise BridgeError("telegram_not_configured")
+            config = service.api_config()
+            if config["paused"]:
+                raise BridgeError("telegram_switch_busy")
             if service.media.budget(service.db.settings()) < 2 * MIB:
                 raise BridgeError("disk_limit")
             with TemporaryDirectory(prefix="asset-test-", dir=service.media.path) as directory:
@@ -584,16 +863,23 @@ def create_app(
                     video,
                     deadline=25,
                 )
-                await service.telegram.upload(
-                    token,
-                    route["chat_id"],
-                    route.get("topic_id"),
-                    video,
-                    "Tapo Cloud Bridge · Test video",
-                    base=service.telegram_base(config),
-                )
-        service.db.event("INFO", "telegram_test_sent")
-        return {"ok": True}
+
+                async def send(chat, topic):
+                    await service.telegram.upload(
+                        token,
+                        chat,
+                        topic,
+                        video,
+                        "Tapo Cloud Bridge · Test video",
+                        base=service.telegram_base(config),
+                    )
+
+                result = await test_recipients(service, route, send)
+        service.db.event(
+            "INFO" if result["ok"] else "WARNING",
+            "telegram_test_sent" if result["ok"] else "telegram_test_partial",
+        )
+        return result
 
     @app.get("/api/cloud", dependencies=access)
     async def cloud_status(service=Depends(get_service)):
@@ -624,15 +910,19 @@ def create_app(
     async def history(
         state: STATES | None = None, before: int | None = None, service=Depends(get_service)
     ):
-        return service.db.all(
-            JOB_VIEW
-            + " WHERE (? IS NULL OR j.state=?) AND (? IS NULL OR j.id<?) ORDER BY j.id DESC LIMIT ?",
-            (state, state, before, before, PAGE_SIZE),
+        return service.db.enrich_history(
+            service.db.all(
+                JOB_VIEW
+                + " WHERE (? IS NULL OR j.state=?) AND (? IS NULL OR j.id<?) ORDER BY j.id DESC LIMIT ?",
+                (state, state, before, before, PAGE_SIZE),
+            )
         )
 
     @app.post("/api/history/{job_id}/retry", dependencies=access)
-    async def retry(job_id: int, service=Depends(get_service)):
-        if not service.retry_job(job_id):
+    async def retry(job_id: int, recipient_id: int | None = None, service=Depends(get_service)):
+        if recipient_id is not None and recipient_id < 1:
+            raise HTTPException(422, "invalid_input")
+        if not service.retry_job(job_id, recipient_id=recipient_id):
             raise HTTPException(409, "job_conflict")
         return {"ok": True}
 
@@ -647,7 +937,9 @@ def create_app(
 
     @app.post("/api/history/{job_id}/resolve", dependencies=access)
     async def resolve(job_id: int, body: Resolution, service=Depends(get_service)):
-        if not service.db.recover_uncertain(job_id, received=body.action == "received"):
+        if not service.db.recover_uncertain(
+            job_id, received=body.action == "received", recipient_id=body.recipient_id
+        ):
             raise HTTPException(409, "job_conflict")
         if service.db.one("SELECT state FROM jobs WHERE id=?", (job_id,))["state"] == "sent":
             service.media.clean(job_id)

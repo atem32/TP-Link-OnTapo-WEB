@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import routes
 from .errors import BridgeError
 
 PUBLIC = "https://api.telegram.org"
@@ -181,7 +182,14 @@ class Telegram:
 
     @staticmethod
     def fields(chat, topic):
-        fields = {"chat_id": str(chat)}
+        try:
+            targets = routes(str(chat), topic)
+        except ValueError:
+            raise BridgeError("telegram_invalid_chat_ids", permanent=True) from None
+        if len(targets) != 1:
+            raise BridgeError("telegram_invalid_chat_ids", permanent=True)
+        chat, topic = targets[0]
+        fields = {"chat_id": chat}
         if topic:
             fields["message_thread_id"] = str(topic)
         return fields

@@ -85,7 +85,7 @@ async def test_archive_export_range_downloads_and_delivery_fairness(exporter, mo
     item, status_url = await request_export(viewing, client, route, period)
     async with asyncio.timeout(20):
         await arrived.wait()
-        pending = (await client.get(status_url)).json()
+        pending = (await client.get(status_url, headers=HEADERS)).json()
         assert pending["status"] == "preparing" and pending["total"] == 2
         assert pending["skipped"] == 1 and pending["done"] == 0
         job = {
@@ -101,7 +101,7 @@ async def test_archive_export_range_downloads_and_delivery_fairness(exporter, mo
         sizes, _ = await asyncio.gather(telegram, item.task)
         assert sizes[0] > 0
     assert activity == ["export", "telegram", "export"]
-    status = (await client.get(status_url)).json()
+    status = (await client.get(status_url, headers=HEADERS)).json()
     assert status["status"] == "ready" and status["done"] == status["total"] == 2
     response = await client.get(status_url + "/file")
     assert response.headers["content-type"] == "application/zip"
@@ -168,7 +168,7 @@ async def test_cancel_or_expire_discards_partial_export_and_releases_lock(export
     item, url = await request_export(state.viewing, client, route, period)
     async with asyncio.timeout(5):
         await arrived.wait()
-    assert (await client.get(url)).json()["current_bytes"] == 1024
+    assert (await client.get(url, headers=HEADERS)).json()["current_bytes"] == 1024
     reply = await client.post(route, headers=HEADERS, json=period)
     assert reply.json() == {"detail": "archive_export_busy"}
     if expire:
@@ -178,7 +178,7 @@ async def test_cancel_or_expire_discards_partial_export_and_releases_lock(export
         assert (await client.delete(url, headers=HEADERS)).status_code == 200
     assert item.task.cancelled()
     assert not item.path.exists()
-    assert (await client.get(url)).status_code == 404
+    assert (await client.get(url, headers=HEADERS)).status_code == 404
     assert not state.service.media.disk_lock.locked()
     assert not cloud.playback_locks["owner"].locked()
 
@@ -194,5 +194,5 @@ async def test_disk_limit_cleans_incomplete_zip(exporter, monkeypatch):
     monkeypatch.setattr(media, "budget", reduced_budget)
     item, url = await request_export(state.viewing, client, route, period)
     await item.task
-    assert (await client.get(url)).json()["error"] == "disk_limit"
+    assert (await client.get(url, headers=HEADERS)).json()["error"] == "disk_limit"
     assert not item.path.exists()

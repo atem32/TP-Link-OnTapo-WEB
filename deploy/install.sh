@@ -14,6 +14,7 @@ check_only=0
 install_port=8080
 install_bind=0.0.0.0
 network_options=0
+guarded=0
 
 fail() { printf 'Tapo Cloud Bridge: %s\n' "$*" >&2; exit 1; }
 
@@ -61,6 +62,50 @@ done
 (( !rollback || (!network_options && !check_only) )) || fail 'Use --rollback by itself.'
 (( !check_only || (offline && !network_options) )) || fail 'Use --check with --archive ARCHIVE SHA256.'
 
+# A root broker already holds the deployment flock. Validate its exact
+# constraints before APT, recovery files or any application changes. Load
+# the installed common helper only from a root-owned, protected release.
+if [[ -v TAPO_EXPECT_CURRENT || -v TAPO_EXPECT_TARGET || ${TAPO_DEPLOY_INHERITED_LOCK:-0} != 0 ]]; then
+    (( EUID == 0 && !check_only && !network_options && (offline || rollback) )) || fail 'Invalid guarded deployment arguments.'
+    [[ ${TAPO_DEPLOY_INHERITED_LOCK:-0} == 1 ]] || fail 'Guarded deployment requires the inherited lock.'
+    guarded=1
+    guarded_release=$(readlink -f "$root/current") || fail 'No current release.'
+    [[ ${guarded_release%/*} == "$root/releases" && ${guarded_release##*/} =~ ^release\.[A-Za-z0-9]+$ ]] || fail 'Untrusted current release.'
+    for path in "$root" "$root/releases" "$guarded_release" "$guarded_release/deploy"; do
+        [[ -d $path && ! -L $path ]] || fail 'Untrusted release directory.'
+        read -r owner mode < <(stat -c '%u %a' "$path") || fail 'Untrusted release directory.'
+        if [[ $owner != 0 || ! $mode =~ ^[0-7]+$ ]] || (( (8#$mode & 8#022) != 0 )); then fail 'Untrusted release directory.'; fi
+    done
+    helper="$guarded_release/deploy/common.sh"
+    [[ -f $helper && ! -L $helper ]] || fail 'Untrusted deployment helper.'
+    read -r owner mode < <(stat -c '%u %a' "$helper") || fail 'Untrusted deployment helper.'
+    if [[ $owner != 0 || ! $mode =~ ^[0-7]+$ ]] || (( (8#$mode & 8#022) != 0 )); then fail 'Untrusted deployment helper.'; fi
+    # shellcheck source=deploy/common.sh
+    source "$helper"
+    if ! declare -F verify_inherited_lock >/dev/null || ! declare -F check_expected_current >/dev/null; then
+        fail 'The installed deployment helper cannot accept guarded requests.'
+    fi
+    require_root || fail 'Could not adopt the inherited deployment lock.'
+    if ! trusted_release "$guarded_release" || ! link_matches "$guarded_release" current; then
+        fail 'Untrusted current release.'
+    fi
+    guarded_current=$(release_version "$guarded_release") || fail 'Could not read the current version.'
+    check_expected_current "$guarded_current" || fail 'The current Bridge version changed.'
+    if (( rollback )); then
+        guarded_previous=$(readlink -f "$root/previous") || fail 'No previous release.'
+        if ! trusted_release "$guarded_previous" || ! link_matches "$guarded_previous" previous; then
+            fail 'Untrusted previous release.'
+        fi
+        guarded_target=$(release_version "$guarded_previous") || fail 'Could not read the rollback target.'
+        check_expected_target "$guarded_target" || fail 'The rollback target changed.'
+    else
+        if ! dpkg --compare-versions "${TAPO_EXPECT_TARGET:-}" ge 0.5.3 ||
+            ! dpkg --compare-versions "${TAPO_EXPECT_TARGET:-}" gt "$guarded_current"; then
+            fail 'Invalid guarded update target.'
+        fi
+    fi
+fi
+
 if (( check_only )); then
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/tapo-check.XXXXXXXX")
 else
@@ -88,6 +133,10 @@ cleanup() {
             # Do not remove executable files until the service is truly stopped.
             if ! stop_service || ! systemctl disable --now tapo-bridge.service tapo-ontapo-update.socket; then
                 printf 'Could not stop the incomplete installation; leaving its files for recovery.\n' >&2
+                exit 1
+            fi
+            if declare -F remove_bridge_units >/dev/null && ! remove_bridge_units; then
+                printf 'Could not stop the incomplete Bridge update listener; leaving its files for recovery.\n' >&2
                 exit 1
             fi
             if link_matches "$version_dir" current; then
@@ -122,10 +171,10 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 trap 'if (( BASH_SUBSHELL == 0 )); then printf "Tapo Cloud Bridge: installation stopped at line %s. Check the preceding error.\n" "$LINENO" >&2; fi' ERR
 
-if (( !rollback && !check_only )); then
-    apt-get update
+prepare_packages() {
+    apt-get update 9>&- || return 1
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        python3 python3-venv ffmpeg util-linux ca-certificates curl tzdata libgcc-s1 libstdc++6
+        python3 python3-venv ffmpeg util-linux ca-certificates curl tzdata libgcc-s1 libstdc++6 9>&- || return 1
     install_bind=$(/usr/bin/python3 -I - "$install_bind" <<'PY_BIND'
 import ipaddress
 import sys
@@ -135,8 +184,12 @@ try:
 except ValueError:
     raise SystemExit("Bind address must be an IPv4 or IPv6 address.") from None
 PY_BIND
-    )
-fi
+    ) || return 1
+}
+
+# An existing guarded installation already has Python and curl. Delay package
+# changes until its verified archive's version also matches the request.
+if (( !rollback && !check_only && !guarded )); then prepare_packages; fi
 
 download() {
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
@@ -282,6 +335,10 @@ if not all((source / filename).is_file() for filename in required):
 version = tomllib.loads((source / "pyproject.toml").read_text())["project"]["version"]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or tuple(map(int, version.split("."))) < (0, 5, 2):
     raise SystemExit("This installer requires a release archive from 0.5.2 onward. Use the older release's own installer for an older archive.")
+if tuple(map(int, version.split("."))) >= (0, 5, 3) and not all((source / "deploy" / name).is_file() for name in (
+    "bridge_update.py", "tapo-bridge-update.socket", "tapo-bridge-update@.service",
+)):
+    raise SystemExit("Release archive is missing the Bridge update helper or units.")
 if source.name != f"tapo-cloud-bridge-v{version}" or (sys.argv[3] and sys.argv[3] != f"v{version}"):
     raise SystemExit("The archive version does not match the release.")
 print(source)
@@ -292,12 +349,22 @@ if (( check_only )); then
     printf 'Tapo Cloud Bridge %s archive checksum and layout verified. Nothing installed.\n' "$target_version"
     exit 0
 fi
+if (( guarded )); then
+    [[ $target_version == "$TAPO_EXPECT_TARGET" ]] || fail 'The archive does not match the requested version.'
+fi
 # The shared deployment code comes from the verified application archive.
 # shellcheck source=deploy/common.sh
 source "$source_dir/deploy/common.sh"
 require_root
+if (( guarded )); then
+    # The source release's helper must also confirm the same locked versions.
+    if ! check_expected_current "$(release_version "$root/current")" || ! check_expected_target "$target_version"; then
+        fail 'The requested Bridge versions no longer match.'
+    fi
+fi
 [[ ! -e /var/backups/tapo-bridge/pending-update && ! -L /var/backups/tapo-bridge/pending-update ]] ||
     fail 'An interrupted update needs recovery; do not remove its backup or maintenance marker.'
+if (( guarded )); then prepare_packages; fi
 export TMPDIR="$scratch"
 install -d -m 0755 "$root" "$root/releases"
 prepare_python
@@ -316,12 +383,22 @@ if [[ -L $root/current ]]; then
         fail 'This installer supports existing installations from 0.5.0 onward.'
     if [[ $current_version == "$target_version" ]]; then
         systemctl enable --now "$unit" tapo-ontapo-update.socket
+        if declare -F apply_bridge_units >/dev/null; then
+            apply_bridge_units "$(readlink -f "$root/current")" || fail 'Could not verify the Bridge update listener.'
+        fi
     elif dpkg --compare-versions "$target_version" gt "$current_version"; then
-        flock -u 9
-        exec 9>&-
-        # Use the verified candidate updater, so upgrades from older versions
-        # also benefit from the new deployment safeguards.
-        bash "$source_dir/deploy/update.sh" "$scratch/bridge.tar.gz" "$expected"
+        # A modern candidate updater adopts precisely the same lock and
+        # repeats both version checks. Old 0.5.2 helpers use their old lock
+        # handoff only for an unguarded manual install of that archive.
+        if dpkg --compare-versions "$target_version" ge 0.5.3; then
+            TAPO_DEPLOY_INHERITED_LOCK=1 TAPO_EXPECT_CURRENT="$current_version" TAPO_EXPECT_TARGET="$target_version" \
+                bash "$source_dir/deploy/update.sh" "$scratch/bridge.tar.gz" "$expected"
+        else
+            (( !guarded )) || fail 'The selected archive cannot adopt the inherited lock.'
+            flock -u 9
+            exec 9>&-
+            bash "$source_dir/deploy/update.sh" "$scratch/bridge.tar.gz" "$expected"
+        fi
     else
         fail "Installed version $current_version is newer than $target_version. Use --rollback for a deliberate rollback."
     fi
@@ -347,6 +424,9 @@ else
     switch "$version_dir" current || fail 'Could not switch current release.'
     apply_unit "$version_dir/deploy/tapo-bridge.service" || fail 'Could not install the application unit.'
     apply_ontapo_units "$version_dir" || fail 'Could not install OnTapo units.'
+    if declare -F apply_bridge_units >/dev/null; then
+        apply_bridge_units "$version_dir" || fail 'Could not install Bridge update units.'
+    fi
     release_matches "$version_dir" "$version_dir/deploy/tapo-bridge.service" || fail 'Could not verify the installed release.'
     systemctl enable --now "$unit"
 fi

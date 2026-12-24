@@ -13,6 +13,8 @@ prior_previous=
 if ! trusted_release "$old" || ! link_matches "$old" current || [[ ! -x $old/venv/bin/tapo-bridge ]]; then
     fail 'Install Tapo Cloud Bridge before updating.'
 fi
+current_version=$(release_version "$old") || fail 'Could not read the current Bridge version.'
+check_expected_current "$current_version" || fail 'The current Bridge version changed.'
 if [[ -L $app_root/previous ]]; then
     prior_previous=$(readlink -f "$app_root/previous") || fail 'The previous release link is broken.'
     if ! trusted_release "$prior_previous" || ! link_matches "$prior_previous" previous; then
@@ -24,12 +26,10 @@ fi
 [[ ! -e /var/lib/tapo-ontapo/transaction.json ]] || fail 'Recover the interrupted OnTapo activation before updating the application.'
 backup_dir=/var/backups/tapo-bridge
 [[ ! -L $backup_dir ]] || fail 'Unexpected linked backup directory.'
-install -d -m 0700 -o root -g root "$backup_dir"
 recovery="$backup_dir/pending-update"
 if [[ -e $recovery || -L $recovery ]] || as_service test -e "$app_state/.maintenance" || as_service test -L "$app_state/.maintenance"; then
     fail "An interrupted update needs recovery. Inspect $recovery and do not remove its backup or the maintenance marker."
 fi
-prepare_ontapo_account
 # Debian 13 /tmp may be a small tmpfs. Keep staging on disk.
 scratch=$(mktemp -d /var/tmp/tapo-update.XXXXXXXX)
 export TMPDIR="$scratch"
@@ -78,6 +78,79 @@ PY
     ln -fT -- "$recovery/database.sqlite3" "$snapshot.next" || return 1
     mv -Tf "$snapshot.next" "$snapshot" || return 1
     sync "$backup_dir"
+}
+
+check_legacy_telegram_compatibility() {
+    # The 0.5.2 runtime cannot understand a multi-recipient route or its
+    # per-recipient delivery receipts. Check read-only before stopping and
+    # again with writers stopped. Never read credentials under root or print
+    # them when reporting an incompatible token binding.
+    if (( rollback )) && dpkg --compare-versions "$current_version" ge 0.5.3 &&
+        dpkg --compare-versions "$target_version" lt 0.5.3; then
+        as_service "$python" -I - "$app_state" <<'PY' || return 1
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import sys
+from pathlib import Path
+
+state = Path(sys.argv[1])
+
+
+def current_token_digest():
+    path = state / "secrets/telegram.json"
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, "rb") as secret:
+        info = os.fstat(secret.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError("unexpected token file")
+        content = secret.read(4097)
+        if len(content) > 4096:
+            raise ValueError("unexpected token file size")
+        value = json.loads(content)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("unexpected token type")
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+try:
+    with sqlite3.connect((state / "bridge.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=3) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        row = db.execute("SELECT value FROM config WHERE key='telegram_multi_route_used'").fetchone()
+        if row is not None and json.loads(row[0]) is not False:
+            raise SystemExit("The older Bridge release cannot safely read multi-recipient Telegram state.")
+
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        # Even a single-recipient snapshot may contain a held/token-pinned or
+        # partially delivered recording. Include pre-media recipient rows
+        # without parts. Historical delivered/discarded rows are safe.
+        if "job_recipients" in tables and db.execute(
+            "SELECT 1 FROM job_recipients r LEFT JOIN jobs j ON j.id=r.job_id "
+            "WHERE j.id IS NULL OR j.state NOT IN ('sent','discarded') LIMIT 1"
+        ).fetchone():
+            raise SystemExit("The older Bridge release cannot safely read unresolved Telegram recording deliveries.")
+        if "alert_recipients" in tables and db.execute(
+            "SELECT 1 FROM alert_recipients r LEFT JOIN camera_alerts a ON a.id=r.alert_id "
+            "WHERE a.id IS NULL OR a.state NOT IN ('sent','discarded') LIMIT 1"
+        ).fetchone():
+            raise SystemExit("The older Bridge release cannot safely read unresolved Telegram alert deliveries.")
+
+        row = db.execute("SELECT value FROM config WHERE key='telegram_route_token'").fetchone()
+        if row is not None and json.loads(row[0]) != current_token_digest():
+            raise SystemExit("The Telegram route token binding is unresolved; older Bridge could use the wrong bot.")
+except (sqlite3.Error, OSError, ValueError, TypeError):
+    raise SystemExit("Could not verify Telegram state compatibility with the older Bridge release.") from None
+PY
+    fi
+    return 0
 }
 
 restore_database() {
@@ -173,9 +246,9 @@ cleanup() {
         stop_service || hold_recovery 'Could not stop the candidate'
         # Restore and verify every link/unit *before* replacing the live DB.
         # Helpers explicitly propagate failures even in this conditional chain.
-        if ! switch "$old" current || ! link_matches "$old" current ||
+        if ! prepare_bridge_switch "$old" || ! switch "$old" current || ! link_matches "$old" current ||
             ! apply_unit "$recovery/old.service" || ! apply_ontapo_units "$old" ||
-            ! release_matches "$old" "$recovery/old.service"; then
+            ! apply_bridge_units "$old" || ! release_matches "$old" "$recovery/old.service"; then
             hold_recovery 'Could not restore the previous release'
         fi
         if (( previous_changed )); then
@@ -208,8 +281,8 @@ cleanup() {
         if (( recovery_owned )) && { ! unit_matches "$recovery/old.service" || ! loaded_unit_matches; }; then
             hold_recovery 'Could not verify the original service unit'
         fi
-        if (( changed )) && ! ontapo_units_match "$old"; then
-            hold_recovery 'Could not verify the original OnTapo units'
+        if (( changed )) && { ! ontapo_units_match "$old" || ! bridge_units_match "$old"; }; then
+            hold_recovery 'Could not verify the original update units'
         fi
     fi
     if (( marker_owned )); then
@@ -239,6 +312,10 @@ if [[ ${1:-} == --rollback && $# == 1 ]]; then
     if [[ $version_dir == "$old" ]] || ! trusted_release "$version_dir" || [[ ! -x $version_dir/venv/bin/tapo-bridge ]]; then
         fail 'No previous release is available.'
     fi
+    target_version=$(release_version "$version_dir") || fail 'Could not read the rollback target.'
+    check_expected_target "$target_version" || fail 'The rollback target changed.'
+    check_legacy_telegram_compatibility || fail 'Rollback refused: older Bridge cannot safely read the Telegram state. The live database and release are unchanged.'
+    prepare_ontapo_account
     preserve_ontapo "$version_dir"
 elif [[ $# == 2 && $2 =~ ^[0-9a-fA-F]{64}$ && -f $1 ]]; then
     archive="$scratch/release.tar.gz"
@@ -274,6 +351,10 @@ root = Path(sys.argv[2]) / paths[0].parts[0]
 version = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or root.name != f"tapo-cloud-bridge-v{version}":
     raise SystemExit("Unexpected release archive version.")
+if not all((root / "deploy" / name).is_file() for name in (
+    "bridge_update.py", "tapo-bridge-update.socket", "tapo-bridge-update@.service",
+)):
+    raise SystemExit("Release archive is missing the Bridge update helper or units.")
 PY
     shopt -s nullglob
     roots=("$scratch/source/"*)
@@ -281,12 +362,13 @@ PY
         fail 'Unexpected release archive layout.'
     fi
     target_version=${roots[0]##*bridge-v}
-    current_version=$(release_version "$old")
+    check_expected_target "$target_version" || fail 'The archive does not match the requested version.'
     if [[ $target_version == "$current_version" ]]; then
         health || fail 'The already installed version failed its health check.'
         exit 0
     fi
     dpkg --compare-versions "$target_version" gt "$current_version" || fail 'The archive is not newer; use --rollback for rollback.'
+    prepare_ontapo_account
     candidate "${roots[0]}"
 else
     echo "Usage: $0 ARCHIVE SHA256 | --rollback" >&2
@@ -294,6 +376,11 @@ else
 fi
 
 systemd-analyze verify "$version_dir/deploy/tapo-bridge.service"
+kind=$(bridge_release_kind "$version_dir") || fail 'Incomplete Bridge update helper.'
+if [[ $kind == broker ]]; then
+    systemd-analyze verify "$version_dir/deploy/tapo-bridge-update.socket" "$version_dir/deploy/tapo-bridge-update@.service"
+fi
+install -d -m 0700 -o root -g root "$backup_dir"
 # Retain a root-private recovery record through signals, host reboot or abrupt
 # termination. A later update must not overwrite an unresolved transaction.
 mkdir -m 0700 "$recovery"
@@ -316,10 +403,13 @@ fi
 stopped=1
 stop_service || fail 'Could not stop the previous service safely.'
 make_snapshot
+check_legacy_telegram_compatibility || fail 'Rollback refused: older Bridge cannot safely read the Telegram state. The live database and release are unchanged.'
 changed=1
+prepare_bridge_switch "$version_dir" || fail 'Could not adjust the Bridge update listener safely.'
 switch "$version_dir" current || fail 'Could not switch current release.'
 apply_unit "$version_dir/deploy/tapo-bridge.service" || fail 'Could not install the candidate unit.'
 apply_ontapo_units "$version_dir" || fail 'Could not install the candidate OnTapo units.'
+apply_bridge_units "$version_dir" || fail 'Could not install the candidate Bridge update units.'
 release_matches "$version_dir" "$version_dir/deploy/tapo-bridge.service" || fail 'Could not verify the candidate release.'
 systemctl start "$unit"
 health || fail 'The updated release failed its health check.'

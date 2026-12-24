@@ -1,11 +1,12 @@
 import {ontapoSettings} from "./ontapo.js";
+import {bridgeUpdates} from "./bridge_update.js";
 import {cameraClient} from "./client.js";
 import {words} from "./i18n.js";
 import {browserApp} from "./pwa.js";
 
 const $ = (selector) => document.querySelector(selector);
 const pages = {overview: "◫", cameras: "▣", live: "▷", archive: "◴", control: "⌖", telegram: "↗", history: "◷", cloud: "☁", settings: "⚙", logs: "≡"};
-const states = ["pending", "preparing", "ready", "sending", "retry", "sent", "failed", "oversize", "uncertain", "discarded"];
+const states = ["pending", "preparing", "ready", "sending", "retry", "sent", "failed", "oversize", "uncertain", "held", "discarded"];
 const settingGroups = {
   poll: ["poll_seconds", "settle_seconds", "stable_seconds"],
   retries: ["retry_base", "retry_max", "max_attempts"],
@@ -15,6 +16,8 @@ let language = localStorage.getItem("tapo-language") || (navigator.language.star
 let theme = localStorage.getItem("tapo-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 let page = "overview";
 let authenticated = false;
+let requirePassword = true;
+let recoveringSession = null;
 let renderId = 0;
 let filter = "";
 let before = "";
@@ -29,14 +32,14 @@ const bytes = (value) => value == null ? "—" : value < 1024 ** 2 ? `${number(M
 const route = (fields) => ({chat_id: fields.chat_id?.trim() || null, topic_id: fields.topic_id ? Number(fields.topic_id) : null});
 const positive = new Set(["connected", "online", "sent", "working", "INFO"]);
 const negative = new Set(["offline", "failed", "oversize", "ERROR", "relogin", "restricted", "unsupported"]);
-const warning = new Set(["uncertain", "retry", "WARNING", "waiting", "unverified", "unavailable"]);
+const warning = new Set(["uncertain", "retry", "held", "WARNING", "waiting", "unverified", "unavailable"]);
 const badge = (code) => `<span class="badge ${positive.has(code) ? "good" : negative.has(code) ? "bad" : warning.has(code) ? "warn" : ""}">${html(t(code))}</span>`;
 const field = (name, value = "", options = {}) => `<label class="field">${html(t(options.label || name))}
   <input name="${name}" type="${options.type || "text"}" value="${html(value)}"
     ${options.required ? "required" : ""} ${options.placeholder ? `placeholder="${html(t(options.placeholder))}"` : ""}
     ${options.autocomplete ? `autocomplete="${options.autocomplete}"` : ""} ${options.attrs || ""}></label>`;
 const routeFields = (data) => [
-  field("chat_id", data.chat_id, {attrs: 'placeholder="-100…" maxlength="32"'}),
+  field("chat_id", data.chat_id, {attrs: 'placeholder="123456789;987654321;555555555" maxlength="400"'}),
   field("topic_id", data.topic_id, {type: "number", attrs: 'min="1" max="2147483647"'}),
 ].join("");
 const heading = (name, actions = "") => `<div class="heading"><div><h1>${html(t(name))}</h1>
@@ -70,15 +73,40 @@ async function api(path, method = "GET", data) {
   }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && path !== "login") {
-      authenticated = false;
-      showAuth();
+    if (response.status === 401 && !["login", "auth"].includes(path)) {
+      // Re-establish passwordless sessions, but never replay the original request.
+      // A stale authenticated tab must not silently repeat a camera or settings mutation.
+      await recoverSession();
     }
     const error = new Error(typeof body.detail === "string" ? body.detail : "loadError");
     error.fields = body.fields || [];
     throw error;
   }
   return body;
+}
+
+async function establishSession() {
+  const state = await api("auth");
+  requirePassword = state.require_password !== false;
+  authenticated = state.authenticated === true;
+  if (!requirePassword && !authenticated) {
+    await api("login", "POST", {});
+    authenticated = true;
+  }
+}
+
+async function recoverSession() {
+  if (!recoveringSession) {
+    authenticated = false;
+    renderId++;
+    recoveringSession = (async () => {
+      try { await establishSession(); }
+      catch { authenticated = false; }
+      // A new render replaces the failed request, including stale GET results.
+      queueMicrotask(() => { render(); });
+    })().finally(() => { recoveringSession = null; });
+  }
+  return recoveringSession;
 }
 
 function applyPreferences() {
@@ -95,8 +123,9 @@ function showAuth() {
   auth.hidden = false;
   auth.innerHTML = `<section class="panel"><div class="brand"><span class="mark" aria-hidden="true"></span>Tapo Cloud Bridge</div>
     <div class="actions">${links()}</div><h1>${html(t("admin"))}</h1>
-    <form data-form="admin">${field("password", "", {type: "password", required: true, autocomplete: "current-password", attrs: 'maxlength="256"'})}
-    <div>${button("signIn", null, "primary")}</div></form></section>`;
+    ${requirePassword ? `<form data-form="admin">${field("password", "", {type: "password", required: true, autocomplete: "current-password", attrs: 'maxlength="256"'})}
+    <div>${button("signIn", null, "primary")}</div></form>` : `<p>${html(t("network"))}</p>
+    <div>${button("refresh", "auth-retry", "primary")}</div>`}</section>`;
   pwa.mount();
 }
 
@@ -108,7 +137,7 @@ function chrome() {
   $("#nav-toggle").textContent = t("navigation");
   $("#nav").innerHTML = Object.entries(pages).map(([key, icon]) => `<a href="#${key}" ${key === page ? 'aria-current="page"' : ""}>
     <span class="nav-icon" aria-hidden="true">${icon}</span>${html(t(key))}</a>`).join("");
-  $("#controls").innerHTML = links() + button("logout", "logout");
+  $("#controls").innerHTML = links() + (requirePassword ? button("logout", "logout") : "");
   pwa.mount();
 }
 
@@ -134,7 +163,7 @@ function metric(title, value, icon, extra = "") {
 async function overview() {
   const data = await api("overview");
   const inQueue = ["pending", "preparing", "ready", "sending", "retry"].reduce((sum, state) => sum + (data.queue[state] || 0), 0);
-  const attention = ["failed", "oversize", "uncertain"].reduce((sum, state) => sum + (data.queue[state] || 0), 0);
+  const attention = ["failed", "oversize", "uncertain", "held"].reduce((sum, state) => sum + (data.queue[state] || 0), 0);
   const problems = attention ? `<a href="#history">${badge("uncertain")} · ${number(attention)}</a>` : "";
   return heading("overview", button("refresh", "refresh")) + `<div class="grid">
     ${metric("system", t(data.worker), "◇")}
@@ -156,7 +185,7 @@ function cameraCard(camera, id) {
     <label class="check"><input type="checkbox" name="enabled" ${camera.enabled ? "checked" : ""}> ${html(t("activeCameras"))}</label>
     <div class="fields">${field("label", camera.label, {attrs: 'maxlength="100"'})}
     ${field("timezone", camera.timezone, {attrs: 'placeholder="Europe/Moscow" maxlength="80"'})}
-    ${routeFields(camera)}</div><p class="hint">${html(t("timezoneHint"))} ${html(t("cameraRoute"))}</p>
+    ${routeFields(camera)}</div><p class="hint">${html(t("timezoneHint"))} ${html(t("cameraRoute"))} ${html(t("recipientListHint"))} ${html(t("topicHint"))}</p>
     <div>${button("save", null, "primary")}</div></form>`;
   let archive = "";
   if (camera.enabled && camera.present) {
@@ -190,7 +219,7 @@ async function telegram() {
       <select name="caption_language">
         <option value="ru" ${data.caption_language === "ru" ? "selected" : ""}>Русский</option>
         <option value="en" ${data.caption_language === "en" ? "selected" : ""}>English</option>
-      </select></label></div><p class="hint">${html(t("topicHint"))}</p><div class="actions">
+      </select></label></div><p class="hint">${html(t("recipientListHint"))} ${html(t("topicHint"))}</p><div class="actions">
     ${button("save", null, "primary")}${button("test", "telegram-test")}
     ${data.has_token ? button("clearToken", "telegram-clear", "danger") : ""}</div></form>`) + await client.telegramApi();
 }
@@ -210,12 +239,39 @@ async function cloud() {
       </div><div>${button("signIn", null, "primary")}</div></form>`));
 }
 
+function adminPasswordField(name, label, required, isNew = false) {
+  return field(name, "", {label, type: "password", required, autocomplete: isNew ? "new-password" : "current-password",
+    attrs: isNew ? 'minlength="14" maxlength="256"' : 'maxlength="256"'});
+}
+
+function adminSettings() {
+  const warning = `<p class="small" role="note">${html(t("adminOpenWarning"))}</p>`;
+  const access = `<form data-form="admin-access" class="stack">
+    <label class="line"><span>${html(t("adminRequirePassword"))}</span>
+      <input type="checkbox" name="require_password" ${requirePassword ? "checked" : ""}></label>
+    <p class="small">${html(t(requirePassword ? "adminPasswordEnabled" : "adminPasswordDisabled"))}</p>
+    ${warning}
+    ${adminPasswordField("current_password", "adminCurrentPassword", true)}
+    ${!requirePassword ? `<p class="small">${html(t("adminEnableHelp"))}</p>
+      ${adminPasswordField("new_password", "adminNewPassword", false, true)}
+      ${adminPasswordField("confirmation", "adminRepeatPassword", false, true)}` : ""}
+    <div>${button("adminApplyAccess", null, "primary")}</div></form>`;
+  const password = `<form data-form="admin-password" class="stack">
+    ${adminPasswordField("current_password", "adminCurrentPassword", true)}
+    ${adminPasswordField("new_password", "adminNewPassword", true, true)}
+    ${adminPasswordField("confirmation", "adminRepeatPassword", true, true)}
+    <div>${button("adminChangePassword", null, "primary")}</div></form>`;
+  return section("adminAccess", access) + section("adminChangePassword", password);
+}
+
 async function settings() {
+  const state = await api("auth");
+  requirePassword = state.require_password !== false;
   const data = await api("settings");
   const settings = Object.entries(settingGroups).map(([group, fields]) => section(group, `<div class="fields">
     ${fields.map((key) => field(key, data[key], {type: "number", required: true, attrs: 'min="0" step="1"'})).join("")}</div>`)).join("");
-  return heading("settings") + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>`
-    + pwa.panel() + await ontapo.panel();
+  return heading("settings") + adminSettings() + `<form data-form="settings">${settings}<div>${button("save", null, "primary")}</div></form>`
+    + await bridgeUpdate.content() + pwa.panel() + await ontapo.panel();
 }
 
 function filterField(values) {
@@ -251,12 +307,25 @@ async function history() {
   const rows = data.map((job) => {
     const id = `data-id="${Number(job.id)}"`;
     let actions = "";
-    if (job.state === "uncertain") actions = `<div class="actions">${button("received", "job-received", "", id)}${button("resend", "job-resend", "", id)}</div>`;
+    if (job.state === "uncertain" && !job.recipients?.length) actions = `<div class="actions">${button("received", "job-received", "", id)}${button("resend", "job-resend", "", id)}</div>`;
     if (["failed", "oversize", "retry"].includes(job.state)) actions = button("retryAction", "job-retry", "", id);
-    if (["failed", "oversize"].includes(job.state)) actions = `<div class="actions">${actions}${button("discard", "job-discard", "danger", id)}</div>`;
-    const destination = job.state === "uncertain" && job.delivery_chat
+    if (["failed", "oversize", "held"].includes(job.state)) actions = `<div class="actions">${actions}${button("discard", "job-discard", "danger", id)}</div>`;
+    const destination = job.delivery_chat
       ? `<span class="small">${html(t("route"))} ${html(job.delivery_chat)}${job.delivery_topic ? " · " + html(job.delivery_topic) : ""}</span>` : "";
+    const recipientDetails = job.recipients?.length ? `<details class="camera-reading">
+      <summary>${html(t("recipientProgress"))}: ${Number(job.delivered_recipients)}/${Number(job.recipient_count)}</summary>
+      <ul class="timeline">${job.recipients.map((recipient) => {
+        const recipientId = `${id} data-recipient="${Number(recipient.id)}"`;
+        const controls = recipient.state === "uncertain"
+          ? `<div class="actions">${button("received", "job-received", "", recipientId)}${button("resend", "job-resend", "", recipientId)}</div>`
+          : ["failed", "oversize", "retry"].includes(recipient.state) ? button("retryAction", "job-retry", "", recipientId) : "";
+        return `<li><div class="stack"><span>${html(recipient.chat_id)}${recipient.topic_id ? " · " + html(recipient.topic_id) : ""}</span>
+          <span class="small">${html(t("parts"))}: ${Number(recipient.delivered_parts)}/${Number(recipient.parts)}</span>
+          ${recipient.error ? `<span class="small">${html(t(recipient.error))}</span>` : ""}
+          ${controls}</div>${badge(recipient.state)}</li>`;
+      }).join("")}</ul></details>` : "";
     const detail = `<div class="stack">${destination}${job.error ? `<span>${html(t(job.error))}</span>` : ""}
+      ${recipientDetails}
       ${job.parts > 1 ? `<span class="small">${html(t("parts"))} ${job.delivered_parts}/${job.parts}</span>` : ""}
       ${job.state === "retry" ? `<span class="small">${html(t("nextRetry"))} ${timeTag(job.next_at)} · ${job.attempts}</span>` : ""}${actions}</div>`;
     return [html(job.camera), timeTag(job.start), timeTag(job.sent_at), html(bytes(job.bytes)), badge(job.state), detail];
@@ -276,6 +345,7 @@ async function logs() {
 }
 
 const ontapo = ontapoSettings({api, t, html, section, button, badge, dateTime, toast});
+const bridgeUpdate = bridgeUpdates({api, t, html, section, button, toast});
 const client = cameraClient({api, t, html, button, field, heading, section, badge, dateTime, bytes, toast, render});
 const pwa = browserApp({t, html, button, section});
 const renderers = {overview, cameras, live: client.live, archive: client.archive, control: client.control,
@@ -300,7 +370,7 @@ async function render() {
     if (id === renderId) {
       $("#view").innerHTML = content;
       client.mounted(page);
-      if (page === "settings") { ontapo.mount(); pwa.mount(); }
+      if (page === "settings") { bridgeUpdate.mount(); ontapo.mount(); pwa.mount(); }
     }
   } catch (error) {
     if (id === renderId) $("#view").innerHTML = heading(page, button("refresh", "refresh")) + empty(error.message);
@@ -312,7 +382,24 @@ async function submit(kind, fields, id) {
   if (kind === "ontapo-policy") return ontapo.save(fields);
   if (kind === "admin") {
     await api("login", "POST", {password: fields.password});
-    authenticated = true;
+    await establishSession();
+  } else if (kind === "admin-password" || kind === "admin-access") {
+    const next = fields.require_password === "on";
+    if (kind === "admin-password") {
+      if (fields.new_password !== fields.confirmation) throw new Error("adminPasswordMismatch");
+      await api("admin/password", "PUT", {current_password: fields.current_password, new_password: fields.new_password});
+    } else {
+      if (next === requirePassword) return;
+      if (next && fields.new_password !== fields.confirmation) throw new Error("adminPasswordMismatch");
+      if (!fields.current_password) throw new Error("adminEnableHelp");
+      if (!confirm(t(next ? "adminEnableConfirm" : "adminDisableConfirm"))) return;
+      const payload = {require_password: next, confirmed: true};
+      payload.current_password = fields.current_password;
+      if (next && fields.new_password) payload.new_password = fields.new_password;
+      await api("admin/access", "PUT", payload);
+    }
+    await establishSession();
+    toast("saved");
   } else if (kind === "camera") {
     await api(`cameras/${id}`, "PUT", {...route(fields), enabled: fields.enabled === "on", label: fields.label, timezone: fields.timezone.trim()});
     toast("saved");
@@ -323,6 +410,10 @@ async function submit(kind, fields, id) {
   } else if (kind === "telegram") {
     const saved = await api("telegram", "PUT", {...route(fields), token: fields.token.trim() || null,
       caption_language: fields.caption_language});
+    const recipient = document.querySelector('form[data-form="telegram"] input[name="chat_id"]');
+    const topic = document.querySelector('form[data-form="telegram"] input[name="topic_id"]');
+    if (recipient) recipient.value = saved.chat_id || "";
+    if (topic) topic.value = saved.topic_id ?? "";
     const token = document.querySelector('form[data-form="telegram"] input[name="token"]');
     if (token) {
       token.value = "";
@@ -347,8 +438,10 @@ document.addEventListener("submit", async (event) => {
   if (!form) return;
   event.preventDefault();
   const fields = Object.fromEntries(new FormData(form));
-  const controls = [...form.querySelectorAll("button")];
-  controls.forEach((element) => { element.disabled = true; });
+  // Do not allow edits to an old form while its save is in flight: a
+  // subsequent render replaces that form with the canonical server values.
+  const controls = [...form.querySelectorAll("button,input,select,textarea")].map((element) => [element, element.disabled]);
+  controls.forEach(([element]) => { element.disabled = true; });
   try {
     await submit(form.dataset.form, fields, Number(form.dataset.id));
   } catch (error) {
@@ -356,7 +449,12 @@ document.addEventListener("submit", async (event) => {
     toast(names ? `${t(error.message)} ${names}` : error.message, true);
     for (const input of form.querySelectorAll('input[type="password"]')) input.value = "";
   } finally {
-    controls.forEach((element) => { element.disabled = false; });
+    if (form.dataset.form.startsWith("admin-")) {
+      for (const input of form.querySelectorAll('input[type="password"]')) input.value = "";
+      const checkbox = form.querySelector('[name="require_password"]');
+      if (checkbox) checkbox.checked = requirePassword;
+    }
+    controls.forEach(([element, disabled]) => { element.disabled = disabled; });
   }
 });
 
@@ -370,12 +468,15 @@ document.addEventListener("click", async (event) => {
     if (action.startsWith("ui-")) { await client.action(action, element); return; }
     if (action.startsWith("pwa-")) { await pwa.action(action); return; }
     if (action.startsWith("ontapo-")) { await ontapo.action(action); return; }
+    if (action.startsWith("bridge-")) { await bridgeUpdate.action(action); return; }
     if (action === "language") {
       language = language === "ru" ? "en" : "ru";
       localStorage.setItem("tapo-language", language);
     } else if (action === "theme") {
       theme = theme === "dark" ? "light" : "dark";
       localStorage.setItem("tapo-theme", theme);
+    } else if (action === "auth-retry") {
+      await establishSession();
     } else if (action === "logout") {
       client.leave();
       client.resetExport();
@@ -397,18 +498,26 @@ document.addEventListener("click", async (event) => {
       await api("telegram", "PUT", {...route(current), clear_token: true});
       toast("saved");
     } else if (action === "telegram-test") {
-      await api(`telegram/test?language=${language}`, "POST");
+      const result = await api(`telegram/test?language=${language}`, "POST");
+      if (!result.ok) {
+        const failed = (result.recipients || []).filter((item) => !item.ok);
+        toast(`${t("telegramTestPartial")} ${failed.map((item) => item.chat_id + ": " + t(item.error)).join("; ")}`, true);
+        return;
+      }
       toast("testOk");
       return;
     } else if (action === "job-retry") {
-      await api(`history/${id}/retry`, "POST");
+      await api(`history/${id}/retry${element.dataset.recipient ? `?recipient_id=${Number(element.dataset.recipient)}` : ""}`, "POST");
     } else if (action === "job-discard") {
       if (!confirm(t("discardConfirm"))) return;
       await api(`history/${id}/discard`, "POST");
     } else if (action === "job-received" || action === "job-resend") {
       const received = action === "job-received";
       if (!confirm(t(received ? "receivedConfirm" : "resendConfirm"))) return;
-      await api(`history/${id}/resolve`, "POST", {action: received ? "received" : "resend"});
+      await api(`history/${id}/resolve`, "POST", {
+        action: received ? "received" : "resend",
+        ...(element.dataset.recipient ? {recipient_id: Number(element.dataset.recipient)} : {}),
+      });
     } else if (action === "more") {
       before = id;
     } else if (action === "refresh") {
@@ -433,8 +542,7 @@ window.addEventListener("hashchange", render);
 pwa.start();
 applyPreferences();
 try {
-  await api("overview");
-  authenticated = true;
+  await establishSession();
 } catch (error) {
   if (error.message !== "admin_required") toast(error.message, true);
 }
