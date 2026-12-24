@@ -1,0 +1,3 @@
+include README.en.md requirements-runtime.txt
+recursive-include deploy *.sh *.service
+recursive-include docs *.md

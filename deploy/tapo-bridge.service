@@ -1,0 +1,35 @@
+[Unit]
+Description=Tapo Cloud Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=tapo-bridge
+Group=tapo-bridge
+Environment=TAPO_STATE=/var/lib/tapo-bridge
+EnvironmentFile=-/etc/tapo-bridge/bridge.env
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy SSL_CERT_FILE SSL_CERT_DIR
+ExecStart=/opt/tapo-bridge/current/venv/bin/tapo-bridge serve
+StateDirectory=tapo-bridge
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tapo-bridge
+UMask=0077
+Restart=always
+RestartSec=8
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

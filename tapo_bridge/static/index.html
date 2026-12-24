@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Tapo Cloud Bridge</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <div id="shell" class="shell" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="#overview"><span class="mark" aria-hidden="true"></span><span>Tapo<br> Cloud Bridge</span></a>
+      <nav id="nav" aria-label="Navigation"></nav>
+    </aside>
+    <main>
+      <header class="topbar"><span id="breadcrumb"></span><div id="controls" class="actions"></div></header>
+      <div class="content" id="view" aria-live="polite"></div>
+    </main>
+  </div>
+  <main id="auth" class="auth" hidden></main>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <noscript>Для Tapo Cloud Bridge требуется JavaScript. / Tapo Cloud Bridge requires JavaScript.</noscript>
+</body>
+</html>

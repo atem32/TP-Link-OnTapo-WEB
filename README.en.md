@@ -1,0 +1,86 @@
+# Tapo Cloud Bridge
+
+A self-hosted service that delivers TP-Link Tapo microSD recordings to Telegram. OnTapo 0.1.0 accesses recordings through the TP-Link cloud relay. A camera on another network requires no Tapo Care subscription, VPN, direct IP connection, RTSP or ONVIF. The service reads recordings created by the camera.
+
+[Русская документация](README.md) · [Recording detection and sources](docs/recordings.md)
+
+## Install on Debian 13
+
+Obtain the source using an authorized checkout of the repository or extract the release archive, then run the installer.
+
+```bash
+sudo bash deploy/install.sh
+```
+
+The installer provides Python 3.13 and FFmpeg, creates the dedicated `tapo-bridge` user, starts the systemd service and prints a generated administrator password once. The UI listens on `127.0.0.1:8080` by default. Forward the container's local port and open `http://127.0.0.1:8080/` on your workstation.
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 admin@lxc-host
+```
+
+For HTTPS access, keep the application on loopback behind a reverse proxy that preserves the incoming `Host`. Set `TAPO_PUBLIC_ORIGIN=https://tapo.example.net` in `/etc/tapo-bridge/bridge.env`, including the port if it is non-default. This enables Secure cookies. Restart the service after changes. `TAPO_BIND` and `TAPO_PORT` configure the listener. `TAPO_ALLOWED_HOSTS` accepts a comma-separated list of additional hostnames.
+
+## Connect
+
+1. Sign in as administrator and open **TP-Link account**. Enter the owner's credentials. If prompted for MFA, request an email code and verify it. The bridge does not retain the TP-Link password.
+2. Set the bot token and Chat ID under **Telegram**. To use a forum topic, enter its Topic ID. A private supergroup topic URL like `https://t.me/c/123456789/42` typically corresponds to Chat ID `-100123456789` and Topic ID `42`. Give the bot permission to post messages and videos in the group. In a private chat, start the bot first. Save the settings and send a test message.
+3. In **Cameras**, enable processing for the cameras you want to monitor. Discovery runs automatically and can also be requested manually. A camera with its own Chat ID uses that destination and its optional Topic ID. An empty Chat ID uses the default destination.
+4. Automatic delivery begins with segments whose start time is at or after the first enablement. Use **Import older recordings** to explicitly approve up to 31 camera-local days. Pausing a camera stops polling and new sends for that camera. Resume catches up from its original activation. A request already in progress can finish.
+
+The default poll interval is 30 seconds. The scanner uses the camera's calendar for today and yesterday. SQLite keeps a catch-up cursor for outages and restarts. Configure an IANA time zone per camera if the automatic offset disagrees with the camera's recording calendar.
+
+## Queue and storage
+
+- One delivery worker limits cloud playback and upload concurrency. Camera polling runs independently across cameras. FFmpeg remuxes supported video codecs to MP4, transcodes incompatible video to H.264 and converts audio to AAC as needed.
+- Files above the public Bot API limit of 50,000,000 bytes are split at video keyframes. If available keyframes cannot produce compliant parts, the job is marked **Too large**. A previously reduced limit can be changed before retrying. Failed jobs can be discarded in **History** to free temporary storage. [Telegram Bot API](https://core.telegram.org/bots/api#sendvideo)
+- Retryable failures use exponential backoff. The default retry limit is `0`, which keeps retrying temporary failures with a capped delay.
+- If Telegram might have accepted a part but delivery could not be confirmed, the corresponding job becomes **Verify delivery**. Check the chat before marking the part delivered or choosing to resend it. Telegram Bot API provides no idempotency key for `sendVideo`. Confirmed parts survive restarts and are not resent automatically.
+- Temporary files are removed once all parts are confirmed. Completed history and the event log are retained for 90 days by default. Deduplication keys persist after history is pruned. Unresolved jobs remain visible.
+- State lives in `/var/lib/tapo-bridge`. Secrets are written atomically with mode `0600` under a `0700` directory. Backups of this directory contain TP-Link and Telegram tokens and need the same access restrictions.
+
+## Operate
+
+```bash
+systemctl status tapo-bridge
+journalctl -u tapo-bridge -f
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+`/healthz` returns HTTP 200 when local workers, SQLite and media binaries are available or 503 for local failures. The protected dashboard shows external service issues. The system journal contains event codes and local identifiers.
+
+To change the administrator password, run the following and restart to invalidate existing admin sessions.
+
+```bash
+sudo -u tapo-bridge /opt/tapo-bridge/current/venv/bin/tapo-bridge \
+  --state /var/lib/tapo-bridge admin
+sudo systemctl restart tapo-bridge
+```
+
+### Update and rollback
+
+Download `tapo-cloud-bridge-vX.Y.Z.tar.gz` and use the matching SHA-256 value in `SHA256SUMS` from the release.
+
+```bash
+sudo /opt/tapo-bridge/current/deploy/update.sh tapo-cloud-bridge-vX.Y.Z.tar.gz <SHA256>
+sudo /opt/tapo-bridge/current/deploy/update.sh --rollback
+```
+
+The updater builds a separate environment, backs up SQLite and checks the new service while polling and sending are paused. Failed activation restores the prior release and the database snapshot. A manual rollback uses the live database when its schema is compatible with the previous release. If it is incompatible, the updater keeps the current release and the data, including deliveries confirmed since the update. The latest preflight snapshot is stored at `/var/backups/tapo-bridge/pre-update.sqlite3`.
+
+## Develop and test
+
+```bash
+python3.13 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements-runtime.txt '.[test,browser]'
+python -m playwright install chromium
+pytest -q
+tapo-bridge admin
+tapo-bridge serve
+```
+
+Media tests require `ffmpeg`, `ffprobe`, and `prlimit`. GitHub Actions test pushes to `main`, pull requests and version tags. A passing tag named `vX.Y.Z` that matches the package version publishes an archive, Python packages and their checksums.
+
+### Checks requiring real equipment
+
+Use the owner's TP-Link account and a C520WS V2 to validate email MFA, refresh, discovery in its actual region, same-day index visibility, segment finalization, local midnight rollover, microSD loop recording, and playback with audio. Use a real bot to verify group and topic delivery. Validate internet outages and LXC restarts with a backlog on the intended installation. OnTapo's upstream proof of microSD retrieval without Tapo Care is for the TC65. C520WS V2 behavior still needs hardware acceptance on the target firmware. [OnTapo verified behavior](https://github.com/noriellecruz/ontapo#what-works)

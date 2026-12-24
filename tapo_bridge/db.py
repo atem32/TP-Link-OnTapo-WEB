@@ -1,0 +1,377 @@
+import json
+import logging
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import date, timedelta
+from pathlib import Path
+
+from .config import CameraConfig, Settings
+
+log = logging.getLogger("tapo_bridge")
+PAGE_SIZE = 50
+
+CAMERA_VIEW = """
+    SELECT c.id,c.name,c.label,c.model,c.present,c.enabled,c.timezone,c.chat_id,c.topic_id,
+           c.last_poll,c.status,b.day AS backfill_day,b.end_day AS backfill_end
+    FROM cameras c LEFT JOIN backfill b ON b.camera_id=c.id
+"""
+JOB_VIEW = """
+    SELECT j.id,j.camera_id,j.start,j.end,j.state,j.attempts,j.next_at,j.error,j.bytes,j.sent_at,
+           j.chat_id AS delivery_chat,j.topic_id AS delivery_topic,
+           coalesce(nullif(c.label,''),c.name) AS camera,
+           (SELECT count(*) FROM parts WHERE job_id=j.id) AS parts,
+           (SELECT count(*) FROM parts WHERE job_id=j.id AND state='sent') AS delivered_parts
+    FROM jobs j JOIN cameras c ON c.id=j.camera_id
+"""
+
+
+class DB:
+    def __init__(self, path: Path):
+        self.path = path
+        self.conn = sqlite3.connect(path, timeout=1)
+        path.chmod(0o600)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
+        migrations = sorted(Path(__file__).with_name("migrations").glob("*.sql"))
+        current = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if current > len(migrations):
+            self.conn.close()
+            raise RuntimeError("database_version_too_new")
+        for version, migration in enumerate(migrations, 1):
+            if version > current:
+                self.conn.executescript(
+                    f"BEGIN IMMEDIATE;\n{migration.read_text()}\nPRAGMA user_version={version};\nCOMMIT;"
+                )
+
+    def close(self):
+        self.conn.close()
+
+    @contextmanager
+    def transaction(self):
+        with self.conn:
+            yield
+
+    def all(self, query, values=()):
+        return [dict(row) for row in self.conn.execute(query, values)]
+
+    def one(self, query, values=()):
+        row = self.conn.execute(query, values).fetchone()
+        return dict(row) if row is not None else None
+
+    def get(self, key, default=None):
+        row = self.one("SELECT value FROM config WHERE key=?", (key,))
+        return json.loads(row["value"]) if row else default
+
+    def put(self, key, value):
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO config VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(value)),
+            )
+
+    def settings(self):
+        return Settings.model_validate(self.get("settings", {}))
+
+    def event(self, level, code, camera_id=None, job_id=None):
+        with self.transaction():
+            self.conn.execute(
+                "INSERT INTO events(at,level,code,camera_id,job_id) VALUES (?,?,?,?,?)",
+                (int(time.time()), level, code, camera_id, job_id),
+            )
+        log.log(getattr(logging, level), "%s camera=%s job=%s", code, camera_id, job_id)
+
+    def discover(self, cameras):
+        with self.transaction():
+            self.conn.execute("UPDATE cameras SET present=0 WHERE present=1")
+            self.conn.executemany(
+                """INSERT INTO cameras(device_id,host,name,model) VALUES (?,?,?,?)
+                   ON CONFLICT(device_id) DO UPDATE SET name=excluded.name,host=excluded.host,
+                   model=excluded.model,present=1""",
+                [
+                    (c.device_id, c.app_server, c.name[:120] or c.model[:80] or "Tapo", c.model[:80])
+                    for c in cameras
+                ],
+            )
+
+    def camera(self, camera_id):
+        return self.one("SELECT * FROM cameras WHERE id=?", (camera_id,))
+
+    def configure_camera(self, camera_id, config: CameraConfig, now: int):
+        old = self.camera(camera_id)
+        if old is None:
+            return False
+        with self.transaction():
+            self.conn.execute(
+                """UPDATE cameras SET enabled=?,label=?,timezone=?,chat_id=?,topic_id=?,
+                   activation=CASE WHEN ? THEN coalesce(activation,?) ELSE activation END,
+                   revision=revision+1,status=CASE WHEN ? THEN 'waiting' ELSE 'paused' END
+                   WHERE id=?""",
+                (
+                    config.enabled,
+                    config.label,
+                    config.timezone,
+                    config.chat_id,
+                    config.topic_id,
+                    config.enabled,
+                    now,
+                    config.enabled,
+                    camera_id,
+                ),
+            )
+            if old["timezone"] != config.timezone:
+                if old["cursor_day"]:
+                    overlap = (date.fromisoformat(old["cursor_day"]) - timedelta(days=1)).isoformat()
+                    self.conn.execute("UPDATE cameras SET cursor_day=? WHERE id=?", (overlap, camera_id))
+                self.conn.execute("DELETE FROM observations WHERE camera_id=?", (camera_id,))
+        return True
+
+    def set_backfill(self, camera_id, first, last):
+        with self.transaction():
+            return bool(
+                self.conn.execute(
+                    """INSERT OR IGNORE INTO backfill(camera_id,day,end_day)
+                   SELECT id,?,? FROM cameras WHERE id=? AND enabled=1 AND present=1""",
+                    (first, last, camera_id),
+                ).rowcount
+            )
+
+    def scan(self, camera_id, day, clips, floor, now, settings, *, revision):
+        """Return whether all eligible clips observed on this day have settled."""
+        camera = self.camera(camera_id)
+        if (
+            not camera
+            or camera["revision"] != revision
+            or not camera["enabled"]
+            or not camera["present"]
+        ):
+            return False
+        # A newer end time supersedes an earlier index row for the same start.
+        candidates = {}
+        for clip in clips:
+            start, end = int(clip.start.timestamp()), int(clip.end.timestamp())
+            if (
+                start >= floor
+                and end > start
+                and (start not in candidates or end > candidates[start][0])
+            ):
+                candidates[start] = (end, clip.video_type)
+        observed = {
+            r["start"]: r
+            for r in self.all(
+                "SELECT start,end,first_seen FROM observations WHERE camera_id=?", (camera_id,)
+            )
+        }
+        existing = {
+            r["start"]
+            for r in self.all(
+                """SELECT start FROM jobs WHERE camera_id=? AND start BETWEEN ? AND ?
+               UNION SELECT start FROM delivered WHERE camera_id=? AND start BETWEEN ? AND ?""",
+                (
+                    camera_id,
+                    min(candidates, default=0),
+                    max(candidates, default=0),
+                    camera_id,
+                    min(candidates, default=0),
+                    max(candidates, default=0),
+                ),
+            )
+        }
+        settled = True
+        with self.transaction():
+            missing = self.all(
+                "SELECT start FROM observations WHERE camera_id=? AND day=?", (camera_id, day)
+            )
+            self.conn.executemany(
+                "DELETE FROM observations WHERE camera_id=? AND start=?",
+                [(camera_id, r["start"]) for r in missing if r["start"] not in candidates],
+            )
+            for start, (end, video_type) in candidates.items():
+                if start in existing:
+                    continue
+                previous = observed.get(start)
+                stable = previous and previous["end"] == end
+                if (
+                    stable
+                    and now - previous["first_seen"] >= settings.stable_seconds
+                    and now - end >= settings.settle_seconds
+                ):
+                    self.conn.execute(
+                        "INSERT INTO jobs(camera_id,start,end,video_type,updated) VALUES (?,?,?,?,?)",
+                        (camera_id, start, end, video_type, now),
+                    )
+                    self.conn.execute(
+                        "DELETE FROM observations WHERE camera_id=? AND start=?", (camera_id, start)
+                    )
+                else:
+                    settled = False
+                    if not stable:
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?)",
+                            (camera_id, start, end, day, now),
+                        )
+        return settled
+
+    def advance(self, camera_id, day, *, manual):
+        tomorrow = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+        with self.transaction():
+            if manual:
+                self.conn.execute(
+                    "DELETE FROM backfill WHERE camera_id=? AND day=? AND end_day=day", (camera_id, day)
+                )
+                self.conn.execute(
+                    "UPDATE backfill SET day=? WHERE camera_id=? AND day=?", (tomorrow, camera_id, day)
+                )
+            else:
+                self.conn.execute("UPDATE cameras SET cursor_day=? WHERE id=?", (tomorrow, camera_id))
+
+    def poll_status(self, camera_id, revision, status, now=None):
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE cameras SET status=?,last_poll=coalesce(?,last_poll) WHERE id=? AND revision=?",
+                (status, now, camera_id, revision),
+            )
+
+    def recover(self):
+        with self.transaction():
+            self.conn.execute("UPDATE jobs SET state='retry' WHERE state='preparing'")
+            self.conn.execute(
+                """UPDATE jobs SET state='uncertain',error='delivery_uncertain'
+                   WHERE state='sending' AND EXISTS
+                   (SELECT 1 FROM parts WHERE job_id=jobs.id AND state='sending')"""
+            )
+            self.conn.execute("UPDATE jobs SET state='ready' WHERE state='sending'")
+
+    def next_job(self, now, global_chat, cloud_ready):
+        return self.one(
+            """SELECT j.*,c.device_id,c.host,coalesce(nullif(c.label,''),c.name) AS camera,
+                      c.chat_id AS override_chat,c.topic_id AS override_topic
+               FROM jobs j JOIN cameras c ON c.id=j.camera_id
+               WHERE j.state IN ('pending','retry','ready') AND j.next_at<=?
+               AND c.present=1 AND c.enabled=1 AND coalesce(j.chat_id,c.chat_id,?) IS NOT NULL
+               AND (? OR EXISTS(SELECT 1 FROM parts WHERE job_id=j.id))
+               ORDER BY j.start,j.id LIMIT 1""",
+            (now, global_chat, cloud_ready),
+        )
+
+    def update_job(self, job_id, state, *, error=None, attempts=None, next_at=0, size=None):
+        with self.transaction():
+            self.conn.execute(
+                """UPDATE jobs SET state=?,error=?,attempts=coalesce(?,attempts),next_at=?,
+                   bytes=coalesce(?,bytes),updated=? WHERE id=?""",
+                (state, error, attempts, next_at, size, int(time.time()), job_id),
+            )
+
+    def prepared(self, job_id, sizes):
+        with self.transaction():
+            self.conn.executemany(
+                "INSERT INTO parts(job_id,number,bytes) VALUES (?,?,?)",
+                [(job_id, number, size) for number, size in enumerate(sizes, 1)],
+            )
+            self.conn.execute(
+                "UPDATE jobs SET state='ready',bytes=?,attempts=0,error=NULL,updated=? WHERE id=?",
+                (sum(sizes), int(time.time()), job_id),
+            )
+
+    def parts(self, job_id):
+        return self.all("SELECT * FROM parts WHERE job_id=? ORDER BY number", (job_id,))
+
+    def intent(self, job_id, part, chat, topic):
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE jobs SET state='sending',chat_id=?,topic_id=?,updated=? WHERE id=?",
+                (chat, topic, int(time.time()), job_id),
+            )
+            self.conn.execute(
+                "UPDATE parts SET state='sending' WHERE job_id=? AND number=?", (job_id, part)
+            )
+
+    def reject_part(self, job_id, part, state, attempts, delay, error):
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE parts SET state='pending' WHERE job_id=? AND number=?", (job_id, part)
+            )
+            self.conn.execute(
+                """UPDATE jobs SET state=?,attempts=?,next_at=?,error=?,updated=?,
+                   chat_id=CASE WHEN EXISTS(SELECT 1 FROM parts WHERE job_id=? AND state='sent')
+                               THEN chat_id END,
+                   topic_id=CASE WHEN EXISTS(SELECT 1 FROM parts WHERE job_id=? AND state='sent')
+                                 THEN topic_id END WHERE id=?""",
+                (state, attempts, delay, error, int(time.time()), job_id, job_id, job_id),
+            )
+
+    def confirm_part(self, job_id, part, message_id):
+        now = int(time.time())
+        with self.transaction():
+            self.conn.execute(
+                "UPDATE parts SET state='sent',message_id=? WHERE job_id=? AND number=?",
+                (message_id, job_id, part),
+            )
+            if self.one("SELECT 1 FROM parts WHERE job_id=? AND state!='sent'", (job_id,)):
+                self.conn.execute(
+                    "UPDATE jobs SET state='ready',error=NULL,attempts=0,next_at=0,updated=? WHERE id=?",
+                    (now, job_id),
+                )
+                return False
+            self.conn.execute(
+                "INSERT OR IGNORE INTO delivered SELECT camera_id,start FROM jobs WHERE id=?", (job_id,)
+            )
+            self.conn.execute(
+                "UPDATE jobs SET state='sent',error=NULL,sent_at=?,updated=? WHERE id=?",
+                (now, now, job_id),
+            )
+            return True
+
+    def retry(self, job_id):
+        with self.transaction():
+            return bool(
+                self.conn.execute(
+                    """UPDATE jobs SET state='retry',attempts=0,error=NULL,next_at=0,updated=?
+                   WHERE id=? AND state IN ('failed','oversize','retry')""",
+                    (int(time.time()), job_id),
+                ).rowcount
+            )
+
+    def discard(self, job_id):
+        with self.transaction():
+            changed = self.conn.execute(
+                """UPDATE jobs SET state='discarded',updated=? WHERE id=?
+                   AND state IN ('failed','oversize')""",
+                (int(time.time()), job_id),
+            ).rowcount
+            if changed:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO delivered SELECT camera_id,start FROM jobs WHERE id=?",
+                    (job_id,),
+                )
+                self.conn.execute("DELETE FROM parts WHERE job_id=? AND state!='sent'", (job_id,))
+            return bool(changed)
+
+    def recover_uncertain(self, job_id, *, received):
+        job = self.one("SELECT state FROM jobs WHERE id=?", (job_id,))
+        part = self.one("SELECT number FROM parts WHERE job_id=? AND state='sending'", (job_id,))
+        if not job or job["state"] != "uncertain" or not part:
+            return False
+        if received:
+            self.confirm_part(job_id, part["number"], None)
+        else:
+            with self.transaction():
+                self.conn.execute(
+                    "UPDATE parts SET state='pending' WHERE job_id=? AND number=?",
+                    (job_id, part["number"]),
+                )
+                self.conn.execute(
+                    "UPDATE jobs SET state='ready',attempts=0,next_at=0,error=NULL,updated=? WHERE id=?",
+                    (int(time.time()), job_id),
+                )
+        return True
+
+    def prune(self, before):
+        with self.transaction():
+            self.conn.execute("DELETE FROM events WHERE at<?", (before,))
+            self.conn.execute(
+                "DELETE FROM jobs WHERE updated<? AND state IN ('sent','discarded')", (before,)
+            )
+            self.conn.execute("DELETE FROM observations WHERE first_seen<?", (before,))
