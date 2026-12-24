@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapo-cloud-bridge"
-version = "0.5.1"
+version = "0.5.2"
 description = "Forward new Tapo microSD recordings from the TP-Link cloud relay to Telegram"
 readme = "README.md"
 license = "MIT AND Apache-2.0"

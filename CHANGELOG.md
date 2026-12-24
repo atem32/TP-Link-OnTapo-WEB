@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.5.2
+
+- **Installer:** new Debian installations listen on `0.0.0.0:8080` and print usable LAN URLs. Existing bind addresses, ports, credentials and data stay unchanged. Choose `--bind 127.0.0.1` for an SSH tunnel or reverse proxy. Plain HTTP is for a trusted network only.
+- Only a configured hostname or the numeric destination of the accepted socket is allowed. Existing admin sessions stop working when the administrator password is reset. Maintenance pauses API reads that could otherwise write state.
+- Cloud operations do not apply delayed responses from a previous login. Invalid discovery and index responses no longer replace known state; manual recording delivery retains the selected extent, and confirmed parts are not resent simply because cleanup failed.
+- Bound simultaneous live-stream scratch reservations, FFmpeg thread usage and Telegram reply sizes. No schema migration is required.
+- The standalone installer and its checksum are included in release assets. Check packages first with `--check --archive ARCHIVE SHA256`. Update staging uses disk rather than small Debian 13 tmpfs mounts; interrupted updates keep a protected recovery record and stop rather than blindly overwriting live SQLite.
+- Release gates include the test suite, secret scanning and disposable Debian 13 systemd VMs that exercise a LAN-accessible fresh install, reinstall, boot and an upgrade from the previous release, rollback and re-upgrade with retained test data. These are not hardware or production LXC tests.
+
 ## 0.5.1
 
 First release for public distribution.

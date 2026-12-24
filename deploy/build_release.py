@@ -73,7 +73,13 @@ def build(out, expected_tag):
             normalize_sdist(package, out / package.name, epoch)
         for package in staging.glob("*.whl"):
             shutil.copyfile(package, out / package.name)
-    files = sorted([*out.glob("*.whl"), *out.glob("*.tar.gz")])
+        # Ship the exact tagged standalone installer alongside its checksum.
+        # Never use the working-tree or latest-branch copy for a numbered release.
+        shutil.copyfile(staging / prefix / "deploy/install.sh", out / "install.sh")
+        (out / "install.sh").chmod(0o755)
+    with (out / "install.sh.sha256").open("w") as checksum:
+        subprocess.run(["sha256sum", "install.sh"], cwd=out, stdout=checksum, check=True)
+    files = sorted(path for path in out.iterdir() if path.is_file())
     with (out / "SHA256SUMS").open("w") as checksums:
         subprocess.run(
             ["sha256sum", *(f"./{file.name}" for file in files)], cwd=out, stdout=checksums, check=True

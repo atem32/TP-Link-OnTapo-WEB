@@ -5,13 +5,13 @@ import logging
 import os
 import secrets
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import uvicorn
 
 from .app import create_app
 from .config import private_dir
 from .db import DB
+from .listener import authority_host, parse_public_origin
 from .security import SecretFiles, store_admin
 
 
@@ -48,22 +48,26 @@ def main():
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             os.environ.pop(key, None)
-        origin = os.environ.get("TAPO_PUBLIC_ORIGIN", "").rstrip("/")
-        allowed_hosts = {"127.0.0.1", "::1", "localhost", args.host}
+        origin = os.environ.get("TAPO_PUBLIC_ORIGIN", "")
+        wildcard_listener = args.host in {"0.0.0.0", "::"}
+        allowed_hosts = {"127.0.0.1", "::1", "localhost"}
+
+        def normalized_host(value):
+            host = authority_host(f"[{value}]" if ":" in value and not value.startswith("[") else value)
+            if not host:
+                parser.error("Listener host and TAPO_ALLOWED_HOSTS must use DNS names or IP addresses")
+            return host
+
+        if not wildcard_listener:
+            allowed_hosts.add(normalized_host(args.host))
         if origin:
-            parsed = urlsplit(origin)
-            if (
-                parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.path
-                or parsed.query
-                or parsed.fragment
-                or parsed.username
-            ):
+            try:
+                origin, host = parse_public_origin(origin)
+            except ValueError:
                 parser.error("TAPO_PUBLIC_ORIGIN requires a scheme and host, with an optional port")
-            allowed_hosts.add(parsed.hostname)
+            allowed_hosts.add(host)
         allowed_hosts.update(
-            host.strip().lower()
+            normalized_host(host.strip())
             for host in os.environ.get("TAPO_ALLOWED_HOSTS", "").split(",")
             if host.strip()
         )
@@ -73,6 +77,7 @@ def main():
             public_origin=origin,
             exit_on_worker_failure=True,
             allowed_hosts=allowed_hosts,
+            wildcard_listener=wildcard_listener,
         )
         uvicorn.run(
             app, host=args.host, port=args.port, access_log=False, proxy_headers=False, workers=1

@@ -20,6 +20,7 @@ LIVE_LEASE = 28
 ASSET_TTL = 900
 FILE_NAME = re.compile(r"(?:index\.m3u8|init\.mp4|segment-[0-9]{6}\.m4s)")
 LIVE_MAX = 3
+LIVE_VIEWER_MAX = 32
 ASSET_MAX = 3
 
 
@@ -219,17 +220,35 @@ class Viewing:
                 if not self.valid(item):
                     raise BridgeError("account_changed")
                 if kind == "snapshot":
-                    limit = min(32 * MIB, self.media.budget(settings))
+                    # The upstream snapshot helper writes its intermediate TS
+                    # to the system temporary directory (outside our spool
+                    # budget) and spawns an untracked ffmpeg. Keep both files
+                    # in the reserved spool and invoke our bounded converter.
+                    limit = min(32 * MIB, self.media.budget(settings) // 2)
                     if limit < 8 * MIB:
                         raise BridgeError("disk_limit")
-                    await self.cloud.preview(
-                        camera,
+                    raw = item.path / "snapshot.ts"
+                    await self.cloud.preview(camera, raw, seconds=4, resolution="HD", limit=limit)
+                    await self.media.ffmpeg(
+                        min(limit, self.media.budget(settings)),
+                        "-protocol_whitelist",
+                        "file",
+                        "-f",
+                        "mpegts",
+                        "-threads",
+                        "1",
+                        "-i",
+                        raw,
+                        "-frames:v",
+                        "1",
+                        "-threads",
+                        "1",
+                        "-q:v",
+                        "3",
                         item.path / "snapshot.jpg",
-                        seconds=4,
-                        resolution="HD",
-                        limit=limit,
-                        snapshot=True,
+                        deadline=45,
                     )
+                    raw.unlink()
                     item.file = "snapshot.jpg"
                 elif kind == "archive":
                     path, _ = await self.media.from_archive(
@@ -284,8 +303,12 @@ class Viewing:
             )
             self.live[key] = item
             item.task = asyncio.create_task(self.run_live(item, camera))
+        now = time.monotonic()
+        item.viewers = {lease: expiry for lease, expiry in item.viewers.items() if expiry > now}
+        if len(item.viewers) >= LIVE_VIEWER_MAX:
+            raise BridgeError("viewing_busy")
         lease = secrets.token_hex(16)
-        item.viewers[lease] = time.monotonic() + LIVE_LEASE
+        item.viewers[lease] = now + LIVE_LEASE
         return item, lease
 
     async def remove_live(self, item):
@@ -309,24 +332,31 @@ class Viewing:
         sample = item.path / "probe.ts"
         pcm = item.path / "probe.g711"
         try:
-            live_budget = min(32 * MIB, self.media.budget(settings) // 12)
-            if live_budget < 8 * MIB:
-                raise BridgeError("disk_limit")
+            async with self.media.disk_lock:
+                if not self.valid(item):
+                    raise BridgeError("account_changed")
+                file_limit = self.media.reserve_live(item.path, settings)
             await self.cloud.preview(
-                camera, sample, seconds=4, resolution=item.resolution, limit=min(live_budget, 16 * MIB)
+                camera, sample, seconds=4, resolution=item.resolution, limit=file_limit
             )
             video, _, audio = await self.media.probe(sample)
-            encoding = "none" if audio else await self.media.audio_layout(sample, pcm, settings)
+            encoding = (
+                "none" if audio else await self.media.audio_layout(sample, pcm, settings, own=item.path)
+            )
             sample.unlink()
             pcm.unlink(missing_ok=True)
             item.audio = bool(audio or encoding != "none")
             self.cameras.record(item.camera, "live", {"state": "working", "at": int(time.time())})
-            await self.live_pipeline(item, camera, video, audio, encoding, min(live_budget, 12 * MIB))
+            await self.live_pipeline(item, camera, video, audio, encoding, file_limit)
         except (BridgeError, OSError) as exc:
             item.error = exc.code if isinstance(exc, BridgeError) else "media_failed"
             if self.valid(item):
                 self.cameras.record(item.camera, "live", capability_error(BridgeError(item.error)))
                 self.service.db.event("WARNING", item.error, item.camera)
+        finally:
+            self.media.live_reservations.pop(item.path, None)
+            sample.unlink(missing_ok=True)
+            pcm.unlink(missing_ok=True)
 
     async def live_pipeline(self, item, camera, video, audio, encoding, file_limit):
         source = item.path / "stream.pipe"
@@ -335,7 +365,7 @@ class Viewing:
         children = []
         tasks = []
         try:
-            inputs = ["-f", "mpegts", "-i", str(source)]
+            inputs = ["-f", "mpegts", "-threads", "1", "-i", str(source)]
             mapper = ["-map", "0:a:0?"]
             read_fds = ()
             if encoding != "none":
@@ -348,6 +378,8 @@ class Viewing:
                 inputs = [
                     "-f",
                     "mpegts",
+                    "-threads",
+                    "1",
                     "-i",
                     f"pipe:{video_read}",
                     "-f",
@@ -380,7 +412,9 @@ class Viewing:
                     "-preset",
                     "veryfast",
                     "-threads",
-                    "2",
+                    "1",
+                    "-tune",
+                    "zerolatency",
                     "-pix_fmt",
                     "yuv420p",
                     "-force_key_frames",
@@ -395,6 +429,10 @@ class Viewing:
                 "-nostdin",
                 "-v",
                 "error",
+                "-filter_threads",
+                "1",
+                "-filter_complex_threads",
+                "1",
                 "-protocol_whitelist",
                 "pipe,file",
                 "-analyzeduration",
@@ -441,13 +479,23 @@ class Viewing:
                 )
             )
             encoded = asyncio.create_task(muxer.wait())
-            tasks.extend((producer, encoded))
+
+            async def monitor_spool():
+                while True:
+                    if self.media.directory_usage(item.path) > self.media.live_reservations[item.path]:
+                        raise BridgeError("disk_limit")
+                    await asyncio.sleep(0.5)
+
+            guard = asyncio.create_task(monitor_spool())
+            tasks.extend((producer, encoded, guard))
             startup_deadline = time.monotonic() + 30
             while not (item.path / "index.m3u8").is_file() and not any(task.done() for task in tasks):
                 if time.monotonic() > startup_deadline:
                     raise BridgeError("operation_timeout")
                 await asyncio.sleep(0.25)
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if guard in done:
+                guard.result()
             if producer in done:
                 producer.result()
                 with suppress(TimeoutError):

@@ -203,3 +203,19 @@ def test_unapproved_hosts_and_redirects_are_not_used():
     with pytest.raises(IndexErrorCode, match="ontapo_untrusted_artifact"):
         ontapo_index.open_official("https://other.invalid/file.whl", "files.pythonhosted.org")
     assert ontapo_index.NoRedirect().redirect_request(None, None, None, None, None, None) is None
+
+
+def test_incomplete_index_data_is_a_recoverable_provider_error(monkeypatch, tmp_path, storage):
+    from tapo_bridge import ontapo_index
+
+    monkeypatch.setattr(ontapo_index, "read_official", lambda *a, **k: b'{"files":null}')
+    with pytest.raises(IndexErrorCode, match="ontapo_index_unavailable"):
+        ontapo_index.catalog()
+    with pytest.raises(IndexErrorCode, match="ontapo_index_unavailable"):
+        ontapo_index.release("0.1.0")
+    db, _ = storage
+    manager = OntapoManager(db, audit=tmp_path)
+    (tmp_path / "selection.json").write_text("null")
+    (tmp_path / "history.json").write_text('[null, {"state":"failed"}]')
+    assert manager.summary()["selected"] is None
+    assert manager.summary()["history"] == [{"state": "failed"}]

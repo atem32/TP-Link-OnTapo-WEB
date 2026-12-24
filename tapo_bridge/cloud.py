@@ -4,6 +4,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from datetime import datetime
 
 import httpx
 from ontapo import AuthError, CloudError, DeviceError, MFARequired, OnTapo, OnTapoError, Unauthorized
@@ -191,6 +192,12 @@ class Cloud:
             raise BridgeError("cloud_signin_required")
         generation = self.generation
         for attempt in range(2):
+            # Waiting for the shared refresh lock can overlap a logout or a
+            # login for another account. Never construct a retry from that state.
+            if generation != self.generation:
+                raise BridgeError("account_changed")
+            if not self.usable:
+                raise BridgeError("cloud_signin_required")
             previous = self.data
             # Disable implicit refresh on operation-scoped sessions. A single shared
             # refresh is serialized and its rotated token is committed before reuse.
@@ -202,6 +209,8 @@ class Cloud:
             try:
                 result = await operation(snapshot)
             except Unauthorized:
+                if generation != self.generation:
+                    raise BridgeError("account_changed") from None
                 if attempt:
                     raise BridgeError("cloud_unauthorized") from None
                 await self.refresh(previous, generation)
@@ -220,6 +229,10 @@ class Cloud:
             except DeviceError as exc:
                 code = {-71114: "no_sd_card", -40101: "camera_unsupported"}.get(exc.error_code)
                 raise BridgeError(code or "camera_unavailable") from None
+            except (AttributeError, KeyError, TypeError, OverflowError):
+                # Unexpected provider response fields are a failed operation,
+                # not a reason to crash the polling worker or advance a cursor.
+                raise BridgeError("camera_response_invalid") from None
             except (httpx.HTTPError, OSError, OnTapoError, ValueError):
                 raise BridgeError("cloud_network") from None
             if generation != self.generation:
@@ -233,6 +246,14 @@ class Cloud:
                 return await session.cameras()
 
         cameras = await self.call(list_cameras)
+        if not isinstance(cameras, list) or any(
+            not isinstance(getattr(camera, name, None), str)
+            for camera in cameras
+            for name in ("device_id", "app_server", "name", "model")
+        ):
+            # Keep the last inventory on a malformed discovery, rather than
+            # marking every camera absent or letting the background task die.
+            raise BridgeError("camera_response_invalid")
         self.db.discover(cameras)
         return len(cameras)
 
@@ -241,7 +262,10 @@ class Cloud:
             async with self.client.from_dict(snapshot) as session:
                 return await session.device(camera["device_id"]).camera_now()
 
-        return await self.call(get_time, host=camera["host"])
+        result = await self.call(get_time, host=camera["host"])
+        if not isinstance(result, datetime) or result.utcoffset() is None:
+            raise BridgeError("camera_response_invalid")
+        return result
 
     async def search(self, camera, day):
         async def search_day(snapshot):
@@ -250,7 +274,18 @@ class Cloud:
                     day.replace("-", ""), as_utc=True
                 )
 
-        return await self.call(search_day, host=camera["host"])
+        result = await self.call(search_day, host=camera["host"])
+        if not isinstance(result, list) or any(
+            not isinstance(getattr(clip, "start", None), datetime)
+            or not isinstance(getattr(clip, "end", None), datetime)
+            or clip.start.utcoffset() is None
+            or clip.end.utcoffset() is None
+            or clip.end <= clip.start
+            or type(getattr(clip, "video_type", None)) is not int
+            for clip in result
+        ):
+            raise BridgeError("camera_response_invalid")
+        return result
 
     async def device(self, camera, operation):
         async def apply(snapshot):

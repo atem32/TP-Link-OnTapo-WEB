@@ -1,0 +1,78 @@
+name: Installer acceptance
+
+on:
+  workflow_call:
+    outputs:
+      tested_manifest:
+        description: SHA256 of the identical release manifests accepted by both VM scenarios
+        value: ${{ jobs.verify-manifests.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  debian13-systemd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      fresh_hash: ${{ steps.manifest.outputs.fresh }}
+      upgrade_hash: ${{ steps.manifest.outputs.upgrade }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh, upgrade]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Install disposable VM test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-utils qemu-system-x86 cloud-image-utils genisoimage openssh-client
+          if test -c /dev/kvm; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Build release from the exact checkout
+        run: |
+          python -m pip install build==1.6.1
+          python deploy/build_release.py --out "$RUNNER_TEMP/tapo-release"
+          (cd "$RUNNER_TEMP/tapo-release" && sha256sum --strict -c SHA256SUMS && sha256sum --strict -c install.sh.sha256)
+      - name: Stage the unmodified previously released 0.5.1 source
+        if: matrix.scenario == 'upgrade'
+        run: |
+          set -Eeuo pipefail
+          baseline=f146636f88c356e380b96237d04e9feb5982c7d8
+          [[ $(git rev-parse 'refs/tags/v0.5.1^{commit}') == "$baseline" ]]
+          dir="$RUNNER_TEMP/tapo-baseline"; mkdir -m 700 "$dir"
+          git show "$baseline:deploy/install.sh" > "$dir/install-051.sh"
+          git archive --prefix=tapo-cloud-bridge-v0.5.1/ "$baseline" | gzip -n > "$dir/tapo-cloud-bridge-v0.5.1.tar.gz"
+          (cd "$dir" && sha256sum tapo-cloud-bridge-v0.5.1.tar.gz install-051.sh > BASELINE-SHA256SUMS)
+      - name: Boot Debian 13 and exercise the shipped installer
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: bash tests/ci-systemd-install.sh "$RUNNER_TEMP/tapo-release" "$SCENARIO" "$RUNNER_TEMP/tapo-baseline"
+
+      - name: Record the accepted package manifest
+        id: manifest
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          digest=$(sha256sum "$RUNNER_TEMP/tapo-release/SHA256SUMS" | cut -d ' ' -f1)
+          echo "$SCENARIO=$digest" >> "$GITHUB_OUTPUT"
+
+  verify-manifests:
+    needs: debian13-systemd
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.compare.outputs.digest }}
+    steps:
+      - name: Require byte-identical fresh-install and upgrade inputs
+        id: compare
+        env:
+          FRESH: ${{ needs.debian13-systemd.outputs.fresh_hash }}
+          UPGRADE: ${{ needs.debian13-systemd.outputs.upgrade_hash }}
+        run: |
+          [[ $FRESH =~ ^[a-f0-9]{64}$ && $FRESH == "$UPGRADE" ]]
+          echo "digest=$FRESH" >> "$GITHUB_OUTPUT"

@@ -251,19 +251,28 @@ def systemctl(*args, check=True):
     )
 
 
-def health_endpoint():
+def health_endpoint(path=Path("/etc/tapo-bridge/bridge.env")):
+    # Match the installer's simple EnvironmentFile assignments (including
+    # quoted values and repeated keys). Never evaluate the file as shell.
     config = {}
-    path = Path("/etc/tapo-bridge/bridge.env")
     if path.exists():
         for line in path.read_text().splitlines():
-            match = re.fullmatch(r"TAPO_(BIND|PORT)=([a-zA-Z0-9.:-]+)", line)
+            match = re.fullmatch(r"\s*TAPO_(BIND|PORT)\s*=\s*(.*?)\s*", line)
             if match:
-                config[match[1]] = match[2]
-    bind = config.get("BIND", "127.0.0.1")
+                value = match[2]
+                if len(value) >= 2 and value[0] in "'\"" and value[-1] == value[0]:
+                    value = value[1:-1]
+                config[match[1]] = value
+    bind = config.get("BIND") or "127.0.0.1"
+    port = config.get("PORT") or "8080"
+    if not re.fullmatch(r"[a-zA-Z0-9.:-]+", bind) or not re.fullmatch(r"[0-9]{1,5}", port):
+        raise ValueError("Invalid configured listener")
+    if not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid configured listener")
     bind = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind, bind)
     if ":" in bind:
         bind = f"[{bind}]"
-    return f"http://{bind}:{config.get('PORT', '8080')}/healthz"
+    return f"http://{bind}:{port}/healthz"
 
 
 def healthy(version):

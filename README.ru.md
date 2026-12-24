@@ -2,29 +2,57 @@
 
 Самостоятельный веб-клиент для камер TP-Link Tapo с отправкой записей в Telegram. Если камера, учётная запись и версия OnTapo поддерживают нужные операции, Bridge получает записи microSD через облако TP-Link без Tapo Care, VPN и прямого подключения к камере.
 
-[English](README.md) · [Матрица OnTapo](docs/ontapo-api.md) · [Релизы](https://github.com/atem32/Tapo/releases)
+[English](README.md) · [Матрица OnTapo](docs/ontapo-api.md) · [Релизы](https://github.com/atem32/TP-Link-Ontapo-WEB/releases)
 
 ## Системные требования
 
 Debian 12 или 13 с systemd на amd64 или arm64, в том числе в Proxmox LXC. Нужен исходящий HTTPS к GitHub, PyPI, TP-Link и выбранному серверу Telegram. Установщик добавит FFmpeg, Python 3.13 и зависимости. В Debian 12 Python устанавливается отдельно от системного. Для выгрузок предусмотрите место с учётом лимита временного хранилища и резерва.
 
+При диске 4 ГиБ сначала проверьте одну короткую запись. Для локального Telegram Bot API и многогигабайтных выгрузок нужен отдельный запас места. Начните со стандартного размера Telegram или без отправки. Если в непривилегированном Proxmox LXC с Debian 13 предупреждение о systemd 257 сопровождается ошибками mount-юнитов, включите nesting и перезапустите контейнер до установки.
+
 ## Установка
 
-После открытия репозитория выполните на целевой машине от root.
+При первой установке сервис слушает **все IPv4-интерфейсы** (`0.0.0.0:8080`). В браузере откройте **`http://<IP-контейнера>:8080/`**, а не `0.0.0.0`. Для входа нужен сгенерированный пароль администратора. HTTP допустим в доверенной локальной сети: пароли, cookie и видео идут без шифрования. Не пробрасывайте этот порт из интернета.
+
+Для **приватного репозитория** скачайте конкретный выпуск на компьютере, где уже выполнен вход в GitHub. Токен GitHub на сервере камеры не нужен. В новом пустом каталоге:
 
 ```sh
-apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /root/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /root/tapo-bridge-install.sh
+gh release download v0.5.2 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.2.tar.gz
+sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
-Скрипт скачивает последний стабильный выпуск, сверяет SHA-256, создаёт службу и проверяет её запуск. Сохраните выданный пароль администратора. Для новой установки другой порт задаётся параметром `--port 8081`. При установке из скачанного архива используйте `bash /root/tapo-bridge-install.sh --archive АРХИВ SHA256`.
+Передайте эти четыре файла на контейнер через доверенный SSH-канал. В их каталоге выполните от root:
 
-Стандартный адрес — `http://127.0.0.1:8080/`. Для удалённой настройки используйте порт через SSH.
+```sh
+archive=tapo-cloud-bridge-v0.5.2.tar.gz
+sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
+```
+
+`--archive` устанавливает сам Bridge без обращения к GitHub. Для зависимостей Debian и Python интернет по-прежнему нужен. После проверки службы сохраните выданный пароль администратора. Для общедоступного репозитория установщик без `--archive` также умеет скачивать и проверять последний стабильный выпуск.
+
+Для общедоступного выпуска выполните от root:
+
+```sh
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && (
+  set -e
+  d=$(mktemp -d)
+  trap 'rm -rf -- "$d"' EXIT
+  cd "$d"
+  base=https://github.com/atem32/TP-Link-Ontapo-WEB/releases/latest/download
+  curl -fsSLo install.sh "$base/install.sh"
+  curl -fsSLo install.sh.sha256 "$base/install.sh.sha256"
+  sha256sum --strict -c install.sh.sha256
+  bash ./install.sh
+)
+```
+
+**Для новой установки:** `--bind 127.0.0.1` ограничивает доступ локальным хостом, `--bind ::` включает IPv6, `--port 8081` выбирает другой порт. Обновление не меняет существующий `/etc/tapo-bridge/bridge.env`. Чтобы открыть прежнюю loopback-установку в локальной сети, задайте в нём `TAPO_BIND=0.0.0.0` и перезапустите `tapo-bridge.service`. При прямом подключении разрешён IP назначения; для локального DNS-имени укажите его явно: `TAPO_ALLOWED_HOSTS=tapo.example.net`.
+
+В недоверенной или общей сети используйте HTTPS. Для обратного прокси передавайте исходный `Host`, задайте `TAPO_PUBLIC_ORIGIN=https://tapo.example.net`, перезапустите службу и ограничьте доступ к порту адресом прокси. Если прокси расположен в другом LXC, ему нужен сетевой адрес Bridge, а не loopback. Другой вариант: `--bind 127.0.0.1` и SSH-туннель:
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 user@debian-host
 ```
-
-Для сетевого доступа с HTTPS настройте обратный прокси с сохранением `Host` и укажите `TAPO_PUBLIC_ORIGIN=https://tapo.example.net` в `/etc/tapo-bridge/bridge.env`. После изменения перезапустите службу.
 
 ## Первоначальная настройка
 
@@ -46,6 +74,8 @@ bash /root/tapo-bridge-install.sh --rollback
 systemctl status tapo-bridge
 journalctl -u tapo-bridge -n 50 --no-pager
 ```
+
+Если установщик сообщает о незавершённом обновлении, **не удаляйте** `/var/backups/tapo-bridge/pending-update` и `/var/lib/tapo-bridge/.maintenance`; не подменяйте рабочую SQLite старой копией. От root проверьте `systemctl status tapo-bridge`, `journalctl -u tapo-bridge -b`, `readlink -f /opt/tapo-bridge/{current,previous}` и пути версий в `pending-update/releases`. Перед ручным восстановлением сохраните копию контейнера и защищённую резервную копию. Дальнейшие действия зависят от того, остановлен ли сервис и какая версия работает.
 
 Для удаления приложения дождитесь завершения обновлений, остановите и отключите службу Bridge и сокет обновления OnTapo, удалите установленные юниты и `/opt/tapo-bridge`, затем выполните `systemctl daemon-reload`. Для повторной установки с прежними данными сохраните `/etc/tapo-bridge`, `/var/lib/tapo-bridge` и `/var/lib/tapo-ontapo`.
 

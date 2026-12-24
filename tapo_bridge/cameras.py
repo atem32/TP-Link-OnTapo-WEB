@@ -150,8 +150,12 @@ class Cameras:
                 (key, surveyed, info_at, firmware, json.dumps(data)),
             )
 
-    async def read(self, camera, key, method):
+    async def read(self, camera, key, method, generation=None):
+        if generation is None:
+            generation = self.cloud.generation
         async with self.gate:
+            if generation != self.cloud.generation:
+                return capability_error(BridgeError("account_changed"))
 
             async def invoke(device):
                 return await getattr(device, method)()
@@ -223,7 +227,10 @@ class Cameras:
 
     async def profile(self, key, *, force=False):
         camera = self.camera(key)
+        generation = self.cloud.generation
         await self.service.alarms.observe(camera)
+        if generation != self.cloud.generation:
+            raise BridgeError("account_changed")
         cached = self.cached(key)
         if not force and cached["surveyed"] and time.time() - cached["surveyed"] < CACHE_SECONDS:
             return self.view(camera, cached)
@@ -232,16 +239,17 @@ class Cameras:
                 return self.view(camera, cached)
             raise BridgeError("camera_refresh_busy")
         self.refreshing.add(key)
-        generation = self.cloud.generation
         try:
             methods = BASE | READINGS
-            basic = await self.read(camera, "device", BASE["device"])
+            basic = await self.read(camera, "device", BASE["device"], generation)
+            if generation != self.cloud.generation:
+                raise BridgeError("account_changed")
             firmware = basic.get("value", {}).get("firmware")
             if firmware and firmware != cached["firmware"]:
                 cached["data"] = {}
             rows = await asyncio.gather(
                 *(
-                    self.read(camera, name, method)
+                    self.read(camera, name, method, generation)
                     for name, method in methods.items()
                     if name != "device"
                 )
@@ -343,31 +351,38 @@ class Cameras:
         )
         generation = self.cloud.generation
         basic = (
-            (await self.read(camera, "device", BASE["device"]))
+            (await self.read(camera, "device", BASE["device"], generation))
             if camera["present"]
             else {
                 "state": "unavailable",
                 "reason": "camera_missing",
             }
         )
+        if generation != self.cloud.generation:
+            self.monitor_after.pop(key, None)
+            return
         sd = (
-            await self.read(camera, "sd", BASE["sd"])
+            await self.read(camera, "sd", BASE["sd"], generation)
             if settings.get("storage") and camera["present"]
             else {}
         )
         if generation != self.cloud.generation:
+            self.monitor_after.pop(key, None)
             return
         firmware = basic.get("value", {}).get("firmware")
         if firmware and cached["firmware"] and firmware != cached["firmware"]:
             # Force the next camera card request to re-read the complete capability set.
             self.store(key, surveyed=0, info_at=basic["at"], firmware=firmware, data={"device": basic})
             self.db.event("INFO", "camera_firmware_changed", key)
-        elif basic.get("state") == "working" and cached["surveyed"]:
+        elif cached["surveyed"]:
+            # Always publish the latest reachability result, including failure.
+            # Preserve the last successful info timestamp/firmware, not its
+            # stale online status.
             cached["data"]["device"] = basic
             self.store(
                 key,
                 surveyed=cached["surveyed"],
-                info_at=basic["at"],
+                info_at=basic.get("at", cached["info_at"]),
                 firmware=firmware or cached["firmware"],
                 data=cached["data"],
             )
@@ -384,6 +399,10 @@ class Cameras:
             if failures >= 2 and connection != "offline":
                 connection = "offline"
                 alerts.append("camera_offline_alert")
+        elif settings.get("connection"):
+            # A cloud-side failure cannot confirm camera unreachability and
+            # breaks the sequence of consecutive device failures.
+            failures = 0
         if settings.get("storage") and sd.get("state") == "working":
             state = sd["value"]
             new_storage = (
@@ -415,6 +434,8 @@ class Cameras:
         try:
             await self.service.discover()
             for row in self.db.all("SELECT id FROM cameras WHERE present=1 ORDER BY id"):
+                if self.cloud.generation != generation:
+                    return
                 await self.profile(row["id"])
         except BridgeError:
             return
@@ -428,7 +449,10 @@ class Cameras:
                 self.service.maintenance and self.service.maintenance.exists()
             ):
                 await self.resurvey()
+                generation = self.cloud.generation
                 for camera in self.db.all("SELECT * FROM cameras ORDER BY id"):
+                    if generation != self.cloud.generation or not self.cloud.usable:
+                        break
                     await self.monitor(camera)
             await asyncio.sleep(20)
 

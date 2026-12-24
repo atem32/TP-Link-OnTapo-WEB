@@ -2,7 +2,7 @@
 
 Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Tapo cameras. With a supported camera, account and OnTapo version, it can read microSD recordings over TP-Link's cloud infrastructure without Tapo Care, a VPN or a direct connection to the camera. It supports browser live view, selective camera controls, microSD playback and export, camera event labels, and automatic or manual video delivery to Telegram.
 
-[Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/Tapo/releases)
+[Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/TP-Link-Ontapo-WEB/releases)
 
 ## Requirements
 
@@ -11,23 +11,51 @@ Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Ta
 - Free space for downloaded clips, generated MP4 or ZIP files, and the configured free-space reserve. Keep the spool on local storage.
 - A TP-Link account authorized to access each camera. Use the owner account to establish what a camera supports. A shared account can have access to fewer operations.
 
+With a 4 GiB container disk, test one short recording before enabling automatic processing or backfill. The optional local Telegram Bot API and multi-gigabyte exports need separate capacity. Start with standard Telegram limits or leave delivery off. On Debian 13 Proxmox LXC, if the systemd 257 boot warning is accompanied by failed mount units, enable nesting on the unprivileged container and restart it before installing.
+
 ## Install
 
-On the target host or container, run this command as root after the repository is public.
+A fresh installation listens on **all IPv4 interfaces** (`0.0.0.0:8080`). Open **`http://<container-IP>:8080/`**, not `0.0.0.0`, in your browser. The generated administrator password is required. Restrict HTTP to a trusted LAN: it does not encrypt passwords, session cookies or video. Do not forward this port from the internet.
+
+For a **private repository**, download the numbered release on a workstation already authenticated to GitHub. Do not put a GitHub access token on the camera host. In a new empty directory:
 
 ```sh
-apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /root/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /root/tapo-bridge-install.sh
+gh release download v0.5.2 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.2.tar.gz
+sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
-The installer selects the latest stable release, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /root/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
+Transfer those four files over your trusted SSH path. From their directory on the container, as root:
 
-The default listener is `http://127.0.0.1:8080/`. To open it from another computer, forward the port from a trusted SSH connection and open that URL on your workstation.
+```sh
+archive=tapo-cloud-bridge-v0.5.2.tar.gz
+sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
+```
+
+`--archive` avoids a GitHub download of the Bridge itself; Debian and Python dependencies still need network access. The installer provisions the dependencies, generates the admin password and checks service health. Keep the password private. For public access to the release files, the standalone installer can also select and verify the latest stable archive automatically.
+
+For a publicly downloadable release, run as root:
+
+```sh
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && (
+  set -e
+  d=$(mktemp -d)
+  trap 'rm -rf -- "$d"' EXIT
+  cd "$d"
+  base=https://github.com/atem32/TP-Link-Ontapo-WEB/releases/latest/download
+  curl -fsSLo install.sh "$base/install.sh"
+  curl -fsSLo install.sh.sha256 "$base/install.sh.sha256"
+  sha256sum --strict -c install.sh.sha256
+  bash ./install.sh
+)
+```
+
+**Listener options for a fresh installation:** `--bind 127.0.0.1` for loopback only, `--bind ::` for an IPv6 listener, `--port 8081` for a different port. Upgrades leave `/etc/tapo-bridge/bridge.env` unchanged, including old loopback-only installations. To opt in on an existing installation, set `TAPO_BIND=0.0.0.0` there and restart `tapo-bridge.service`. Direct LAN access accepts the destination IP of the connection; for a trusted DNS alias set `TAPO_ALLOWED_HOSTS=tapo.example.net`. Do not use a wildcard hostname.
+
+Use HTTPS on untrusted or shared networks. For a reverse proxy, preserve `Host`, set `TAPO_PUBLIC_ORIGIN=https://tapo.example.net`, restart the service, and restrict the backend port to the proxy. Use loopback when both services share the same host; for a proxy in another LXC, use the backend LAN address and firewall. Alternatively use `--bind 127.0.0.1` and an SSH tunnel:
 
 ```sh
 ssh -N -L 8080:127.0.0.1:8080 user@debian-host
 ```
-
-For shared network access, use an HTTPS reverse proxy that preserves `Host`, keep the service on loopback, and set `TAPO_PUBLIC_ORIGIN=https://tapo.example.net` in `/etc/tapo-bridge/bridge.env`. Restart the service after editing this file.
 
 ## First use
 
@@ -49,6 +77,8 @@ bash /root/tapo-bridge-install.sh --rollback
 systemctl status tapo-bridge
 journalctl -u tapo-bridge -n 50 --no-pager
 ```
+
+If an update reports an unresolved transaction, **do not remove** `/var/backups/tapo-bridge/pending-update` or `/var/lib/tapo-bridge/.maintenance`, and do not copy an old SQLite snapshot over the live database. As root, record `systemctl status tapo-bridge`, `journalctl -u tapo-bridge -b`, `readlink -f /opt/tapo-bridge/{current,previous}` and the release paths in `pending-update/releases`. Preserve the guest and its protected backup before manual recovery. A stopped service, a running old release and a running candidate require different recovery decisions.
 
 To remove the application while retaining data, stop and disable the Bridge and OnTapo update socket, remove the installed Bridge units and `/opt/tapo-bridge`, then reload systemd. Wait for any update to finish before removal. Keep `/etc/tapo-bridge`, `/var/lib/tapo-bridge` and `/var/lib/tapo-ontapo` if you plan to reinstall.
 
