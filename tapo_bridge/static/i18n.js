@@ -175,7 +175,7 @@ Object.assign(words, {
   quality: ["Quality", "Качество"], startPreview: ["Play live", "Начать просмотр"], stopPreview: ["Stop", "Остановить"],
   snapshot: ["Snapshot", "Снимок"], capture: ["Record clip", "Записать ролик"], seconds: ["Seconds", "Секунды"],
   live_idle: ["Preview is stopped.", "Просмотр остановлен."], live_audio: ["Audio available. Unmute in the player.", "Звук доступен. Включите его в плеере."],
-  live_silent: ["Video only.", "Видео без звука."], live_browser: ["This browser cannot play the live stream.", "Браузер не поддерживает этот поток."],
+  live_silent: ["Video only.", "Видео без звука."], live_browser: ["Playback failed. Check H.264/AAC support in your browser.", "Поток не воспроизводится. Проверьте поддержку H.264/AAC в браузере."],
   viewing_busy: ["All viewing slots are in use.", "Все слоты просмотра заняты."],
   live_profile_busy: ["Another viewer is using a different quality on this camera.", "Другой зритель выбрал другое качество для этой камеры."],
   view_expired: ["The viewing session expired.", "Сеанс просмотра завершён."],

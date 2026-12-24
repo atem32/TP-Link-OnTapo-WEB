@@ -31,7 +31,7 @@ The default poll interval is 30 seconds. The scanner uses the camera's calendar 
 
 ## Live view and camera controls
 
-- **Live video** starts a relay HLS stream on demand. Select HD or VGA and use the player's audio and fullscreen controls. Up to three cameras can be watched at once. Snapshots use the OnTapo HD capture method. Short 5–30 second clips use the selected profile. Leaving the page releases the stream. An abandoned connection expires automatically.
+- **Live video** starts a relay HLS stream on demand. Select HD or VGA and use the player's audio and fullscreen controls. Live playback requires a browser with H.264/AAC support. Up to three cameras can be watched at once. Snapshots use the OnTapo HD capture method. Short 5–30 second clips use the selected profile. Leaving the page releases the stream. An abandoned connection expires automatically.
 - **SD archive** shows the camera-local calendar, timeline, continuous recordings and events. Play, download or enqueue a selected clip using the microSD archive. Delivery status and deduplication are shared with the automatic queue.
 - **Camera controls** show firmware, hardware revision, components, clock, orientation, SD status and readable settings. Where PTZ is reported, set a step or recall a saved position. Gateway-restricted settings are shown as read-only when their getters succeed. Camera and microSD monitoring alerts can also be enabled here.
 
