@@ -102,10 +102,13 @@ prepare_python() {
             fail 'CPython archive checksum mismatch.'
         runtime_stage=$(mktemp -d "$root/.python.XXXXXXXX")
         tar -xzf "$scratch/python.tar.gz" -C "$runtime_stage" --strip-components=1 --no-same-owner
-        chmod 0755 "$runtime_stage"
+        chmod -R u+rwX,go+rX,go-w "$runtime_stage"
         "$runtime_stage/bin/python3" -I -c 'import sqlite3, ssl, sys, venv; sys.exit(sys.version_info[:2] != (3, 13))'
         mv -T -- "$runtime_stage" "$managed_python"
         runtime_stage=
+    else
+        # A previous interrupted installation may have left root-only mode bits.
+        chmod -R u+rwX,go+rX,go-w "$managed_python"
     fi
     export PATH="$managed_python/bin:$PATH"
 }
