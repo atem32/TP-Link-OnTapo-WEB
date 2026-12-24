@@ -464,3 +464,212 @@ async def test_malformed_telegram_state_holds_queue_without_crashing_monitor(
         )
     finally:
         db.close()
+
+
+def test_migration_of_legacy_discard_keeps_receipt_but_total_unknown(tmp_path):
+    path = tmp_path / "bridge.sqlite3"
+    migrations = Path(__file__).parents[1] / "tapo_bridge" / "migrations"
+    with sqlite3.connect(path) as old:
+        for name in ("001_initial", "002_camera_client", "003_camera_alarms"):
+            old.executescript((migrations / f"{name}.sql").read_text())
+            if name != "001_initial":
+                old.execute("INSERT INTO config VALUES (?, 'true')", (f"schema:{name}",))
+        # Same stored state as the actual 0.5.2 intent/confirm/reject/discard
+        # lifecycle: retain the confirmed receipt, delete only unsent physical
+        # rows, and preserve the historical clip deduplication marker.
+        old.executescript("""
+            PRAGMA user_version=1;
+            INSERT INTO cameras(id,device_id,host,name,model,chat_id,enabled)
+                VALUES (1,'one','host','Gate','Model','101',1);
+            INSERT INTO jobs(id,camera_id,start,end,video_type,updated,state,chat_id)
+                VALUES (1,1,100,150,2,200,'failed','101'),
+                       (2,1,200,250,2,300,'sent','101');
+            INSERT INTO parts VALUES (1,1,40,12,'sent'),(1,2,30,NULL,'pending'),
+                                     (2,1,20,13,'sent'),(2,2,25,14,'sent');
+            UPDATE jobs SET state='discarded' WHERE id=1 AND state='failed';
+            INSERT OR IGNORE INTO delivered SELECT camera_id,start FROM jobs WHERE id IN (1,2);
+            DELETE FROM parts WHERE job_id=1 AND state!='sent';
+        """)
+    db = DB(path)
+    try:
+        discarded = history(db, 1)
+        recipient = discarded["recipients"][0]
+        assert discarded["state"] == "discarded"
+        assert discarded["parts"] is None and discarded["delivery_parts"] is None
+        assert discarded["delivered_recipients"] == 0
+        assert discarded["delivered_delivery_parts"] == 1
+        assert recipient["state"] == "discarded" and recipient["parts"] is None
+        assert recipient["delivered_parts"] == 1
+        assert db.one(
+            "SELECT number,message_id FROM recipient_parts WHERE recipient_id=?", (recipient["id"],)
+        ) == {
+            "number": 1,
+            "message_id": 12,
+        }
+        assert db.one("SELECT 1 FROM delivered WHERE camera_id=1 AND start=100")
+        delivered = history(db, 2)
+        assert delivered["state"] == "sent" and delivered["delivered_recipients"] == 1
+        assert delivered["recipients"][0]["state"] == "sent"
+        assert delivered["delivery_parts"] == delivered["delivered_delivery_parts"] == 2
+    finally:
+        db.close()
+
+
+async def test_modern_discard_preserves_full_recipient_completion(tmp_path):
+    db, vault, media, bot, clock = services(tmp_path)
+    try:
+        configure(db, vault)
+        service = make_service(db, vault, bot, media, clock)
+        bot.errors[("202", None, "part-002.mp4")] = BridgeError("telegram_rejected", permanent=True)
+        await drain(service)
+        # 101 and 303 received every part; 202 received the first part only.
+        job = history(db, 1)
+        assert job["state"] == "failed"
+        assert db.discard(1)
+        job = history(db, 1)
+        assert job["state"] == "discarded"
+        assert job["delivered_recipients"] == 2 and job["delivery_parts"] == 6
+        results = {r["chat_id"]: r for r in job["recipients"]}
+        assert results["101"]["state"] == results["303"]["state"] == "sent"
+        assert results["202"]["state"] == "discarded" and results["202"]["delivered_parts"] == 1
+        assert results["202"]["parts"] == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("revoke_during_preparation", [True, False])
+@pytest.mark.parametrize("finalize", ["restore", "discard"])
+async def test_pre_media_revocation_holds_parent_and_preserves_retry(
+    tmp_path, monkeypatch, revoke_during_preparation, finalize
+):
+    db, vault, media, bot, clock = services(tmp_path)
+    try:
+        job_id = configure(db, vault, route="101")
+        service = make_service(db, vault, bot, media, clock)
+        entered, finish = asyncio.Event(), asyncio.Event()
+        real_prepare = media.prepare
+
+        async def transient_prepare(*args):
+            entered.set()
+            await finish.wait()
+            raise BridgeError("relay_failed")
+
+        monkeypatch.setattr(media, "prepare", transient_prepare)
+        task = asyncio.create_task(service.work_once())
+        await asyncio.wait_for(entered.wait(), 2)
+        assert history(db, job_id)["state"] == "preparing"
+        if revoke_during_preparation:
+            db.put("telegram_route", {"chat_id": "404"})
+            service.refresh_routes()
+            assert history(db, job_id)["state"] == "preparing"
+            assert not db.discard(job_id)
+        finish.set()
+        assert await asyncio.wait_for(task, 2)
+        if not revoke_during_preparation:
+            assert history(db, job_id)["state"] == "retry"
+            db.put("telegram_route", {"chat_id": "404"})
+            service.refresh_routes()
+        held = db.one("SELECT state,attempts,next_at,error FROM jobs WHERE id=?", (job_id,))
+        assert held["state"] == "held" and held["attempts"] == 1
+        assert held["next_at"] > NOW and held["error"] == "relay_failed"
+        assert not db.parts(job_id)
+        detail = history(db, job_id)
+        assert detail["state"] == "held" and detail["error"] == "telegram_route_changed"
+        assert detail["recipients"][0]["state"] == "held"
+        assert not bot.calls
+
+        db.close()
+        db = DB(tmp_path / "bridge.sqlite3")
+        db.recover()
+        service = make_service(db, vault, bot, media, clock)
+        assert not await service.work_once()
+        assert history(db, job_id)["state"] == "held"
+        if finalize == "discard":
+            assert db.discard(job_id)
+            assert history(db, job_id)["state"] == "discarded"
+            assert db.one("SELECT 1 FROM delivered WHERE camera_id=1 AND start=?", (NOW - 100,))
+            assert not bot.calls
+        else:
+            db.put("telegram_route", {"chat_id": "101;404"})
+            service.refresh_routes()
+            restored = db.one("SELECT state,attempts,next_at,error FROM jobs WHERE id=?", (job_id,))
+            assert restored == {**held, "state": "retry"}
+            assert not await service.work_once()
+            clock[0] = restored["next_at"] + 1
+            monkeypatch.setattr(media, "prepare", real_prepare)
+            await drain(service)
+            assert [chat for chat, _, _ in bot.calls] == ["101", "101"]
+            assert history(db, job_id)["state"] == "sent"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("transition", ["retry", "rebuild", "extent"])
+@pytest.mark.parametrize("finalize", ["restore", "discard"])
+async def test_explicit_queue_actions_preserve_pre_media_hold(
+    tmp_path, monkeypatch, transition, finalize
+):
+    db, vault, media, bot, clock = services(tmp_path)
+    try:
+        job_id = configure(db, vault, route="101")
+        service = make_service(db, vault, bot, media, clock)
+        real_prepare = media.prepare
+        if transition == "rebuild":
+            assert await service.work_once()
+            (media.ready(job_id) / "part-001.mp4").unlink()
+            assert await service.work_once()
+            assert db.parts(job_id)
+        else:
+
+            async def fail_prepare(*args):
+                raise BridgeError("relay_failed", permanent=True)
+
+            monkeypatch.setattr(media, "prepare", fail_prepare)
+            assert await service.work_once()
+            assert not db.parts(job_id)
+        assert history(db, job_id)["state"] == "failed"
+        rid = db.job_recipients(job_id)[0]["id"]
+        db.put("telegram_route", {"chat_id": "404"})
+        service.refresh_routes()
+        assert db.job_recipients(job_id)[0]["held"] == 1
+        assert not await service.work_once()
+        if transition == "extent":
+            result = db.manual_job(1, NOW - 100, NOW - 80, 2, NOW)
+            assert result == {"id": job_id, "state": "held"}
+            assert history(db, job_id)["end"] == NOW - 80
+        else:
+            # Same Service entry point as POST /api/history/{id}/retry,
+            # including regeneration after a physical media failure.
+            assert service.retry_job(job_id, recipient_id=rid)
+        assert db.one("SELECT state,attempts,next_at,error FROM jobs WHERE id=?", (job_id,)) == {
+            "state": "held",
+            "attempts": 0,
+            "next_at": 0,
+            "error": None,
+        }
+        assert history(db, job_id)["recipients"][0]["state"] == "held"
+        assert not db.parts(job_id)
+        assert not await service.work_once()
+        assert not bot.calls
+
+        db.close()
+        db = DB(tmp_path / "bridge.sqlite3")
+        db.recover()
+        service = make_service(db, vault, bot, media, clock)
+        assert history(db, job_id)["state"] == "held"
+        assert not await service.work_once()
+        if finalize == "discard":
+            assert db.discard(job_id)
+            assert history(db, job_id)["state"] == "discarded"
+            assert db.one("SELECT 1 FROM delivered WHERE camera_id=1 AND start=?", (NOW - 100,))
+            assert not bot.calls
+        else:
+            db.put("telegram_route", {"chat_id": "101;404"})
+            service.refresh_routes()
+            assert history(db, job_id)["state"] == "pending"
+            monkeypatch.setattr(media, "prepare", real_prepare)
+            await drain(service)
+            assert [chat for chat, _, _ in bot.calls] == ["101", "101"]
+            assert history(db, job_id)["state"] == "sent"
+    finally:
+        db.close()

@@ -337,3 +337,35 @@ async def test_camera_multi_override_snapshots_independently_of_inherited_route(
             )
             assert db.ensure_job_recipients(job, route, digest)
             assert tuple(r["chat_id"] for r in db.job_recipients(job_id)) == expected
+
+
+async def test_history_retry_after_revocation_remains_held_and_discardable(tmp_path):
+    import time
+
+    def no_provider(_):
+        pytest.fail("A revoked recording destination must never reach Telegram")
+
+    async with web(tmp_path, httpx.MockTransport(no_provider)) as (app, client, _):
+        await configure(client, chat_id="101")
+        db = app.state.service.db
+        route, digest = db.get("telegram_route"), db.get("telegram_route_token")
+        now = int(time.time())
+        job_id = db.manual_job(1, now - 60, now - 30, 2, now)["id"]
+        job = db.next_job(now, route["chat_id"], True)
+        assert db.ensure_job_recipients(job, route, digest)
+        db.update_job(job_id, "failed", attempts=1, error="relay_failed")
+        await configure(client, chat_id="404")
+        assert db.job_recipients(job_id)[0]["held"] == 1
+        retry = await client.post(f"/api/history/{job_id}/retry", headers=HEADERS)
+        assert retry.status_code == 200
+        held = (await client.get("/api/history?state=held", headers=HEADERS)).json()
+        assert len(held) == 1 and held[0]["id"] == job_id
+        assert held[0]["recipients"][0]["chat_id"] == "101"
+        assert held[0]["recipients"][0]["state"] == "held"
+        assert db.next_job(now, "404", True) is None
+        discard = await client.post(f"/api/history/{job_id}/discard", headers=HEADERS)
+        assert discard.status_code == 200
+        discarded = (await client.get("/api/history?state=discarded", headers=HEADERS)).json()
+        assert len(discarded) == 1 and discarded[0]["id"] == job_id
+        assert discarded[0]["delivered_recipients"] == discarded[0]["delivered_delivery_parts"] == 0
+        assert db.one("SELECT 1 FROM delivered WHERE camera_id=1 AND start=?", (now - 60,))

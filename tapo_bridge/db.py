@@ -235,6 +235,7 @@ class DB:
                        updated=?,error=NULL,bytes=NULL,manual=1 WHERE id=?""",
                     (end, video_type, now, previous["id"]),
                 )
+                self._sync_pre_media_hold(previous["id"])
             else:
                 self.conn.execute(
                     """INSERT INTO jobs(camera_id,start,end,video_type,updated,manual) VALUES (?,?,?,?,?,1)
@@ -430,6 +431,10 @@ class DB:
                    bytes=coalesce(?,bytes),updated=? WHERE id=?""",
                 (state, error, attempts, next_at, size, int(time.time()), job_id),
             )
+            # A route can be revoked while preparation runs outside the
+            # Telegram lock. Re-project a transient preparation failure now,
+            # even if no media parts have been created yet.
+            self._sync_pre_media_hold(job_id)
 
     def prepared(self, job_id, sizes):
         with self.transaction():
@@ -500,13 +505,14 @@ class DB:
 
     def retry(self, job_id):
         with self.transaction():
-            return bool(
-                self.conn.execute(
-                    """UPDATE jobs SET state='retry',attempts=0,error=NULL,next_at=0,updated=?
+            changed = self.conn.execute(
+                """UPDATE jobs SET state='retry',attempts=0,error=NULL,next_at=0,updated=?
                    WHERE id=? AND state IN ('failed','oversize','retry')""",
-                    (int(time.time()), job_id),
-                ).rowcount
-            )
+                (int(time.time()), job_id),
+            ).rowcount
+            if changed:
+                self._sync_pre_media_hold(job_id)
+            return bool(changed)
 
     def discard(self, job_id):
         with self.transaction():
@@ -690,17 +696,45 @@ class DB:
             (job_id,),
         )
 
-    def _sync_job(self, job_id):
-        """Project per-recipient progress into the existing physical queue."""
-        job = self.one("SELECT state FROM jobs WHERE id=?", (job_id,))
+    def _sync_pre_media_hold(self, job_id):
+        """Hold an unprepared snapshot whose destinations are all revoked."""
+        job = self.one("SELECT state,attempts,next_at,error FROM jobs WHERE id=?", (job_id,))
         if (
             not job
-            or job["state"] == "discarded"
-            or not self.one(
+            or job["state"] not in {"pending", "retry", "ready", "held"}
+            or self.one("SELECT 1 FROM parts WHERE job_id=?", (job_id,))
+            or self.one(
                 "SELECT 1 FROM recipient_parts p JOIN job_recipients r ON r.id=p.recipient_id WHERE r.job_id=?",
                 (job_id,),
             )
         ):
+            # In particular, never mark an active preparation discardable.
+            return
+        recipients = self.job_recipients(job_id)
+        if not recipients:
+            return
+        all_held = all(recipient["held"] for recipient in recipients)
+        if all_held and job["state"] != "held":
+            # Keep preparation error, attempts and deadline intact.
+            state = "held"
+        elif not all_held and job["state"] == "held":
+            state = "retry" if job["attempts"] or job["next_at"] or job["error"] else "pending"
+        else:
+            return
+        self.conn.execute(
+            "UPDATE jobs SET state=?,updated=? WHERE id=?", (state, int(time.time()), job_id)
+        )
+
+    def _sync_job(self, job_id):
+        """Project per-recipient progress into the existing physical queue."""
+        job = self.one("SELECT state FROM jobs WHERE id=?", (job_id,))
+        if not job or job["state"] == "discarded":
+            return False
+        if not self.one(
+            "SELECT 1 FROM recipient_parts p JOIN job_recipients r ON r.id=p.recipient_id WHERE r.job_id=?",
+            (job_id,),
+        ):
+            self._sync_pre_media_hold(job_id)
             return False
         self.conn.execute(
             """UPDATE parts SET state=CASE
@@ -836,12 +870,13 @@ class DB:
                     "SELECT id FROM job_recipients WHERE job_id=? AND id=?", (job_id, recipient_id)
                 ):
                     return False
-                return bool(
-                    self.conn.execute(
-                        "UPDATE jobs SET state='retry',attempts=0,error=NULL,next_at=0,updated=? WHERE id=? AND state IN ('failed','oversize','retry')",
-                        (int(time.time()), job_id),
-                    ).rowcount
-                )
+                changed = self.conn.execute(
+                    "UPDATE jobs SET state='retry',attempts=0,error=NULL,next_at=0,updated=? WHERE id=? AND state IN ('failed','oversize','retry')",
+                    (int(time.time()), job_id),
+                ).rowcount
+                if changed:
+                    self._sync_pre_media_hold(job_id)
+                return bool(changed)
             selected = [
                 p
                 for p in heads
@@ -882,18 +917,31 @@ class DB:
                 "UPDATE jobs SET state='retry',attempts=0,next_at=0,error=NULL,bytes=NULL,updated=? WHERE id=?",
                 (int(time.time()), job_id),
             )
+            self._sync_pre_media_hold(job_id)
             return True
 
     def enrich_history(self, rows):
         for job in rows:
             recipients = []
-            for row in self.job_recipients(job["id"]):
+            unknown_total = False
+            for row in self.all(
+                """SELECT id,chat_id,topic_id,held,token_digest IS NULL AS legacy_import
+                   FROM job_recipients WHERE job_id=? ORDER BY id""",
+                (job["id"],),
+            ):
                 parts = self.all(
                     "SELECT * FROM recipient_parts WHERE recipient_id=? ORDER BY number", (row["id"],)
                 )
                 first = next((p for p in parts if p["state"] != "sent"), None)
                 state = first["state"] if first else "sent" if parts else job["state"]
-                if row["held"] and state in {"pending", "retry", "ready", "held"}:
+                # Before 0.5.3, explicit discard removed unconfirmed physical
+                # part rows. Their count cannot be reconstructed, and surviving
+                # receipts do not prove that the entire recording was delivered.
+                legacy_discard = row["legacy_import"] and job["state"] == "discarded"
+                if legacy_discard:
+                    state = "discarded"
+                    unknown_total = True
+                elif row["held"] and state in {"pending", "retry", "ready", "held"}:
                     state = "held"
                 recipients.append(
                     {
@@ -901,7 +949,7 @@ class DB:
                         "chat_id": row["chat_id"],
                         "topic_id": row["topic_id"] or None,
                         "state": state,
-                        "parts": len(parts),
+                        "parts": None if legacy_discard else len(parts),
                         "delivered_parts": sum(p["state"] == "sent" for p in parts),
                         "attempts": first["attempts"] if first else 0,
                         "next_at": first["next_at"] if first else 0,
@@ -915,11 +963,15 @@ class DB:
                         else None,
                     }
                 )
+            if unknown_total:
+                job["parts"] = None
+            if job["state"] == "held":
+                job["error"] = "telegram_route_changed"
             job.update(
                 recipients=recipients,
                 recipient_count=len(recipients),
                 delivered_recipients=sum(r["state"] == "sent" for r in recipients),
-                delivery_parts=sum(r["parts"] for r in recipients),
+                delivery_parts=None if unknown_total else sum(r["parts"] for r in recipients),
                 delivered_delivery_parts=sum(r["delivered_parts"] for r in recipients),
             )
         return rows

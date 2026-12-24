@@ -320,13 +320,13 @@ async function history() {
           ? `<div class="actions">${button("received", "job-received", "", recipientId)}${button("resend", "job-resend", "", recipientId)}</div>`
           : ["failed", "oversize", "retry"].includes(recipient.state) ? button("retryAction", "job-retry", "", recipientId) : "";
         return `<li><div class="stack"><span>${html(recipient.chat_id)}${recipient.topic_id ? " · " + html(recipient.topic_id) : ""}</span>
-          <span class="small">${html(t("parts"))}: ${Number(recipient.delivered_parts)}/${Number(recipient.parts)}</span>
+          <span class="small">${html(t("parts"))}: ${Number(recipient.delivered_parts)}/${recipient.parts == null ? "?" : Number(recipient.parts)}</span>
           ${recipient.error ? `<span class="small">${html(t(recipient.error))}</span>` : ""}
           ${controls}</div>${badge(recipient.state)}</li>`;
       }).join("")}</ul></details>` : "";
     const detail = `<div class="stack">${destination}${job.error ? `<span>${html(t(job.error))}</span>` : ""}
       ${recipientDetails}
-      ${job.parts > 1 ? `<span class="small">${html(t("parts"))} ${job.delivered_parts}/${job.parts}</span>` : ""}
+      ${job.parts > 1 || job.parts == null ? `<span class="small">${html(t("parts"))} ${job.delivered_parts}/${job.parts ?? "?"}</span>` : ""}
       ${job.state === "retry" ? `<span class="small">${html(t("nextRetry"))} ${timeTag(job.next_at)} · ${job.attempts}</span>` : ""}${actions}</div>`;
     return [html(job.camera), timeTag(job.start), timeTag(job.sent_at), html(bytes(job.bytes)), badge(job.state), detail];
   });
