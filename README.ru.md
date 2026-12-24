@@ -65,3 +65,7 @@ journalctl -u tapo-bridge -n 50 --no-pager
 ## Благодарности
 
 Tapo Cloud Bridge — независимое приложение на базе [OnTapo](https://github.com/noriellecruz/ontapo) от noriellecruz и участников проекта. Bridge не является продуктом TP-Link или автора OnTapo. [Сведения об авторстве и лицензиях](THIRD_PARTY_NOTICES.md)
+
+## Лицензия
+
+Код Tapo Cloud Bridge, включая v0.5.0, распространяется по [лицензии MIT](LICENSE). Вложенная библиотека hls.js распространяется по [Apache-2.0](tapo_bridge/static/hls.LICENSE).

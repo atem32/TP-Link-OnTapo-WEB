@@ -2,6 +2,7 @@
 
 ## 0.5.1
 
+- License the Bridge code under MIT and include both project and bundled third-party license notices in the distribution.
 - Add a standalone Debian 12 and 13 installer that verifies release archives and reuses the existing updater and rollback.
 - Add secret scanning, reproducible release packaging, project documentation and third-party notices.
 - Use 0.5.0 as the deployment baseline and remove internal-version downgrade paths.

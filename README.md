@@ -68,3 +68,7 @@ To restore, install a compatible release first. Stop the same units, restore tho
 ## Credits and acknowledgements
 
 Tapo Cloud Bridge is an independent application built on [OnTapo by noriellecruz](https://github.com/noriellecruz/ontapo). It is unaffiliated with TP-Link and the OnTapo author. Thanks to OnTapo and hls.js contributors. See [third-party notices](THIRD_PARTY_NOTICES.md) and [contribution instructions](CONTRIBUTING.md).
+
+## License
+
+The Tapo Cloud Bridge code, including v0.5.0, is available under the [MIT License](LICENSE). Bundled hls.js remains subject to [Apache-2.0](tapo_bridge/static/hls.LICENSE).
