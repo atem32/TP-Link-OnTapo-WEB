@@ -4,8 +4,12 @@
 
 - License the Bridge code under MIT and include both project and bundled third-party license notices in the distribution.
 - Add a standalone Debian 12 and 13 installer that verifies release archives and reuses the existing updater and rollback.
+- Use a separate verified Python 3.13 runtime on Debian 12 and make it accessible to the service account.
+- Start the OnTapo update socket after recovery during boot. The standalone installer applies the same ordering to 0.5.0 deployments.
 - Add secret scanning, reproducible release packaging, project documentation and third-party notices.
 - Use 0.5.0 as the deployment baseline and remove internal-version downgrade paths.
+
+Installer acceptance covered clean Debian 12 and 13 amd64 and Debian 13 LXC. The checks included reinstall, upgrade, rollback and service startup after reboot.
 
 ## 0.5.0
 
