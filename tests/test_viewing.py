@@ -69,8 +69,10 @@ async def test_live_hls_profile_viewer_limits_and_cleanup(storage, tmp_path, foo
                 if first.error:
                     pytest.fail(first.error)
                 await asyncio.sleep(0.15)
-        assert "#EXTM3U" in (first.path / "index.m3u8").read_text()
-        assert list(first.path.glob("segment-*.ts"))
+        playlist = (first.path / "index.m3u8").read_text()
+        assert "#EXTM3U" in playlist and 'URI="init.mp4"' in playlist
+        assert (first.path / "init.mp4").is_file()
+        assert list(first.path.glob("segment-*.m4s"))
         assert relay.preview_calls[:2] == [(4, "VGA", False), (240, "VGA", False)]
         first.viewers.pop(lease)
         await viewing.sweep()

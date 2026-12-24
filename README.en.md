@@ -79,7 +79,7 @@ The updater builds a separate environment, backs up SQLite and checks the new se
 python3.13 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements-runtime.txt '.[test,browser]'
-python -m playwright install chromium
+python -m playwright install --no-shell chromium
 pytest -q
 tapo-bridge admin
 tapo-bridge serve

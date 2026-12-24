@@ -1,5 +1,10 @@
 # Release notes
 
+## 0.2.1
+
+- Package live video as fragmented MP4 within HLS. The browser test exercises actual video playback with the full Chromium distribution.
+- This is the first published 0.2 release. It includes the web client and Bot API features below.
+
 ## 0.2.0
 
 - Browser client with per-camera metadata, capability states and PTZ controls based on OnTapo 0.1.0.

@@ -228,10 +228,12 @@ def create_client_router(access):
         path = item.path / filename
         if not path.is_file():
             raise HTTPException(404, "view_expired")
-        return FileResponse(
-            path,
-            media_type="application/vnd.apple.mpegurl" if filename.endswith(".m3u8") else "video/mp2t",
-        )
+        content_type = {
+            ".m3u8": "application/vnd.apple.mpegurl",
+            ".m4s": "video/iso.segment",
+            ".mp4": "video/mp4",
+        }
+        return FileResponse(path, media_type=content_type[path.suffix])
 
     @router.post("/live/{camera_id}/snapshot", status_code=202)
     async def snapshot(camera_id: int, request: Request):

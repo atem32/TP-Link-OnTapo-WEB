@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tapo-cloud-bridge"
-version = "0.2.0"
+version = "0.2.1"
 description = "Forward new Tapo microSD recordings from the TP-Link cloud relay to Telegram"
 requires-python = ">=3.13,<3.14"
 dependencies = ["fastapi==0.168.4", "uvicorn==0.58.0", "httpx==0.29.0", "ontapo==0.1.0"]

@@ -16,7 +16,7 @@ from .errors import BridgeError
 LIVE_SECONDS = 240
 LIVE_LEASE = 28
 ASSET_TTL = 900
-FILE_NAME = re.compile(r"(?:index\.m3u8|segment-[0-9]{6}\.ts)")
+FILE_NAME = re.compile(r"(?:index\.m3u8|init\.mp4|segment-[0-9]{6}\.m4s)")
 LIVE_MAX = 3
 ASSET_MAX = 3
 
@@ -345,6 +345,10 @@ class Viewing:
                 "copy" if audio and audio[0] == "aac" else "aac",
                 "-f",
                 "hls",
+                "-hls_segment_type",
+                "fmp4",
+                "-hls_fmp4_init_filename",
+                "init.mp4",
                 "-hls_time",
                 "2",
                 "-hls_list_size",
@@ -352,9 +356,9 @@ class Viewing:
                 "-hls_delete_threshold",
                 "2",
                 "-hls_flags",
-                "delete_segments+temp_file+omit_endlist",
+                "delete_segments+temp_file+omit_endlist+independent_segments",
                 "-hls_segment_filename",
-                str(item.path / "segment-%06d.ts"),
+                str(item.path / "segment-%06d.m4s"),
                 str(item.path / "index.m3u8"),
                 pass_fds=read_fds,
             )

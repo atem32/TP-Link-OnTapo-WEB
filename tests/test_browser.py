@@ -83,9 +83,14 @@ def browser_url(tmp_path, footage):
 def test_sections_forms_theme_language_and_mobile(browser_url):
     playwright = pytest.importorskip("playwright.sync_api")
     with playwright.sync_playwright() as runtime:
-        chromium = os.environ.get("CHROMIUM_PATH") or shutil.which("chromium")
-        if not chromium and not os.path.exists(runtime.chromium.executable_path):
-            pytest.skip("Install Chromium with playwright install chromium")
+        chromium = (
+            os.environ.get("CHROMIUM_PATH")
+            or shutil.which("chromium")
+            or shutil.which("google-chrome")
+            or runtime.chromium.executable_path
+        )
+        if not os.path.exists(chromium):
+            pytest.skip("Install full Chromium with playwright install --no-shell chromium")
         browser = runtime.chromium.launch(executable_path=chromium)
         page = browser.new_page(locale="en-US", viewport={"width": 1366, "height": 900})
         errors = []
