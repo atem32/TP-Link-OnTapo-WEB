@@ -16,10 +16,10 @@ Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Ta
 On the target host or container, run this command as root after the repository is public.
 
 ```sh
-apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /tmp/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /tmp/tapo-bridge-install.sh
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /root/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /root/tapo-bridge-install.sh
 ```
 
-The installer selects the latest stable release from 0.5.0 onward, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /tmp/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
+The installer selects the latest stable release from 0.5.0 onward, verifies its archive with the release's `SHA256SUMS`, installs a release-local environment, and starts the systemd units. Save the generated administrator password. The installer prints the URL after the service passes its health check. `--port 8081` selects a port for a fresh installation. With a downloaded release archive, use `bash /root/tapo-bridge-install.sh --archive ARCHIVE SHA256`.
 
 The default listener is `http://127.0.0.1:8080/`. To open it from another computer, forward the port from a trusted SSH connection and open that URL on your workstation.
 
@@ -45,7 +45,7 @@ To install the PWA, open the bridge through HTTPS or loopback in Chrome or Edge 
 Rerun the same installer to update. An already current installation is reused and its health is verified. Upgrades keep the database, secrets and selected compatible OnTapo version. Use **Settings → OnTapo library** to manage that dependency independently. [OnTapo management](docs/ontapo-updates.md)
 
 ```sh
-bash /tmp/tapo-bridge-install.sh --rollback
+bash /root/tapo-bridge-install.sh --rollback
 systemctl status tapo-bridge
 journalctl -u tapo-bridge -n 50 --no-pager
 ```

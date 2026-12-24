@@ -13,10 +13,10 @@ Debian 12 или 13 с systemd на amd64 или arm64, в том числе в 
 После открытия репозитория выполните на целевой машине от root.
 
 ```sh
-apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /tmp/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /tmp/tapo-bridge-install.sh
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSLo /root/tapo-bridge-install.sh https://raw.githubusercontent.com/atem32/Tapo/main/deploy/install.sh && bash /root/tapo-bridge-install.sh
 ```
 
-Скрипт скачивает последний стабильный выпуск начиная с 0.5.0, сверяет SHA-256, создаёт службу и проверяет её запуск. Сохраните выданный пароль администратора. Для новой установки другой порт задаётся параметром `--port 8081`. При установке из скачанного архива используйте `bash /tmp/tapo-bridge-install.sh --archive АРХИВ SHA256`.
+Скрипт скачивает последний стабильный выпуск начиная с 0.5.0, сверяет SHA-256, создаёт службу и проверяет её запуск. Сохраните выданный пароль администратора. Для новой установки другой порт задаётся параметром `--port 8081`. При установке из скачанного архива используйте `bash /root/tapo-bridge-install.sh --archive АРХИВ SHA256`.
 
 Стандартный адрес — `http://127.0.0.1:8080/`. Для удалённой настройки используйте порт через SSH.
 
@@ -42,7 +42,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@debian-host
 Повторно запустите установщик для обновления или проверки текущей установки. Сохраняются настройки, состояние доставки и выбранная совместимая версия OnTapo. Независимое обновление библиотеки доступно в **Настройки → Библиотека OnTapo**. [Управление OnTapo](docs/ontapo-updates.md)
 
 ```sh
-bash /tmp/tapo-bridge-install.sh --rollback
+bash /root/tapo-bridge-install.sh --rollback
 systemctl status tapo-bridge
 journalctl -u tapo-bridge -n 50 --no-pager
 ```
