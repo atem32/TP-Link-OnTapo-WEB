@@ -37,6 +37,10 @@ def build(out, expected_tag):
         ["git", "status", "--porcelain", "--untracked-files=normal"], cwd=root
     ).strip():
         raise SystemExit("Build from a clean Git checkout.")
+    if subprocess.check_output(
+        ["git", "ls-files", "--cached", "--ignored", "--exclude-standard"], cwd=root
+    ).strip():
+        raise SystemExit("Tracked files match a repository exclusion. Remove them before packaging.")
     if out.exists() and any(out.iterdir()):
         raise SystemExit("Use an empty output directory.")
     out.mkdir(parents=True, exist_ok=True)
