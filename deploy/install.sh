@@ -113,9 +113,26 @@ prepare_python() {
     export PATH="$managed_python/bin:$PATH"
 }
 
+prepare_recovery_order() {
+    # Keep the published 0.5.0 recovery unit usable when its socket is
+    # started by sockets.target during boot.
+    local override=/etc/systemd/system/tapo-ontapo-recover.service.d
+    install -d -m 0755 "$override"
+    cat >"$scratch/recovery-order.conf" <<'UNIT'
+[Unit]
+DefaultDependencies=no
+After=local-fs.target
+Before=shutdown.target
+Conflicts=shutdown.target
+UNIT
+    install -m 0644 "$scratch/recovery-order.conf" "$override/bridge-boot-order.conf"
+    systemctl daemon-reload
+}
+
 if (( rollback )); then
     [[ -x $root/current/deploy/update.sh ]] || fail 'No installed application can be rolled back.'
     if [[ -x $managed_python/bin/python3 ]]; then export PATH="$managed_python/bin:$PATH"; fi
+    prepare_recovery_order
     "$root/current/deploy/update.sh" --rollback
     exit 0
 fi
@@ -204,6 +221,7 @@ source "$source_dir/deploy/common.sh"
 require_root
 install -d -m 0755 "$root" "$root/releases"
 prepare_python
+prepare_recovery_order
 
 if [[ -L $root/current ]]; then
     [[ -x $root/current/deploy/update.sh && -x $root/current/venv/bin/python ]] ||
