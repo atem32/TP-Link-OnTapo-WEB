@@ -81,6 +81,43 @@ verify_lan() {
     local url=http://127.0.0.1:18080
     curl -fsS --noproxy '*' --retry 12 --retry-connrefused -H "Host: $guest_ip:8080" "$url/healthz" >/dev/null
     [[ $(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' -H "Host: $guest_ip:8080" "$url/api/overview") == 401 ]]
+    # CI-only synthetic credential flows directly over SSH into the client
+    # process, never into its arguments, output, runner files or Actions logs.
+    # HTTP crosses the forwarded guest interface, not the guest loopback.
+    remote 'sudo cat /root/tapo-smoke-admin' | python3 -c '
+import http.client
+from http.cookies import SimpleCookie
+import json
+import sys
+
+host, version = sys.argv[1:]
+authority = host + ":8080"
+headers = {
+    "Host": authority,
+    "Origin": "http://" + authority,
+    "X-Tapo-Request": "1",
+    "Content-Type": "application/json",
+}
+password = sys.stdin.read().strip()
+connection = http.client.HTTPConnection("127.0.0.1", 18080, timeout=20)
+try:
+    connection.request("POST", "/api/login", json.dumps({"password": password}), headers)
+    response = connection.getresponse()
+    assert response.status == 200
+    cookies = SimpleCookie(response.getheader("Set-Cookie"))
+    assert cookies
+    response.read()
+    headers["Cookie"] = "; ".join(name + "=" + morsel.value for name, morsel in cookies.items())
+    connection.request("GET", "/api/ontapo", headers=headers)
+    response = connection.getresponse()
+    assert response.status == 200 and json.load(response)["bridge"] == version
+    connection.request("POST", "/api/logout", headers=headers)
+    response = connection.getresponse()
+    assert response.status == 200
+    response.read()
+finally:
+    connection.close()
+' "$guest_ip" "$version"
     remote 'systemctl is-active --quiet tapo-bridge.service && systemctl is-active --quiet tapo-ontapo-update.socket'
 }
 if [[ $scenario == fresh ]]; then verify_lan; fi

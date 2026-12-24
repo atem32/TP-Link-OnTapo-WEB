@@ -304,9 +304,10 @@ prepare_python
 prepare_recovery_order
 
 if [[ -L $root/current ]]; then
-    trusted_release "$(readlink -f "$root/current")" &&
-        [[ -x $root/current/deploy/update.sh && -x $root/current/venv/bin/python ]] ||
+    if ! trusted_release "$(readlink -f "$root/current")" ||
+        [[ ! -x $root/current/deploy/update.sh || ! -x $root/current/venv/bin/python ]]; then
         fail 'The current installation is incomplete. Check the current release link and restore it before updating.'
+    fi
     if as_service test -e "$app_state/.maintenance" || as_service test -L "$app_state/.maintenance"; then
         fail 'An interrupted update needs recovery; do not remove its backup or maintenance marker.'
     fi

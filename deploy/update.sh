@@ -10,8 +10,9 @@ python=$(deployment_python)
 fail() { printf 'Bridge update: %s\n' "$*" >&2; exit 1; }
 old=$(readlink -f "$app_root/current")
 prior_previous=
-trusted_release "$old" && link_matches "$old" current && [[ -x $old/venv/bin/tapo-bridge ]] ||
+if ! trusted_release "$old" || ! link_matches "$old" current || [[ ! -x $old/venv/bin/tapo-bridge ]]; then
     fail 'Install Tapo Cloud Bridge before updating.'
+fi
 if [[ -L $app_root/previous ]]; then
     prior_previous=$(readlink -f "$app_root/previous") || fail 'The previous release link is broken.'
     if ! trusted_release "$prior_previous" || ! link_matches "$prior_previous" previous; then
@@ -152,6 +153,12 @@ restore_previous() {
     previous_matches "$prior_previous"
 }
 
+marker_absent() {
+    # Expand $1 only inside the service-UID child shell, not as root.
+    # shellcheck disable=SC2016
+    as_service bash -c '[[ ! -e $1 && ! -L $1 ]]' -- "$app_state/.maintenance"
+}
+
 hold_recovery() {
     trap - EXIT INT TERM HUP
     printf '%s; leaving recovery files and any maintenance marker intact: %s\n' "$1" "$recovery" >&2
@@ -206,8 +213,7 @@ cleanup() {
         fi
     fi
     if (( marker_owned )); then
-        if ! as_service rm -f -- "$app_state/.maintenance" ||
-            ! as_service bash -c '[[ ! -e $1 && ! -L $1 ]]' -- "$app_state/.maintenance"; then
+        if ! as_service rm -f -- "$app_state/.maintenance" || ! marker_absent; then
             hold_recovery 'Could not clear the maintenance marker'
         fi
     fi
@@ -298,6 +304,8 @@ sync "$recovery/old.service" "$recovery/releases" "$recovery" "$backup_dir"
 # Use exclusive create under the service UID. Never root-follow a marker or
 # truncate a path that the unprivileged application could have made a symlink.
 marker_owned=2
+# The service-UID child shell must resolve its own positional parameter.
+# shellcheck disable=SC2016
 as_service bash -c 'set -o noclobber; : > "$1"' -- "$app_state/.maintenance"
 marker_owned=1
 if systemctl is-active --quiet "$unit"; then
@@ -323,7 +331,7 @@ fi
 # From this point on the live database is authoritative even if cleanup fails.
 committed=1
 as_service rm -f -- "$app_state/.maintenance"
-if ! as_service bash -c '[[ ! -e $1 && ! -L $1 ]]' -- "$app_state/.maintenance"; then
+if ! marker_absent; then
     hold_recovery 'Could not clear the maintenance marker'
 fi
 marker_owned=0
