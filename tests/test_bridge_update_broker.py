@@ -162,6 +162,70 @@ def test_download_verifies_manifest_and_github_digest(tmp_path, monkeypatch):
         broker.stage_package(version, "github", destination)
 
 
+@pytest.mark.parametrize("repo", ["atem32/TP-Link-Ontapo-WEB", "ATEM32/tp-link-ontapo-web"])
+def test_repository_case_change_preserves_verified_asset_download(tmp_path, monkeypatch, repo):
+    version = "0.5.5"
+    archive = b"synthetic release"
+    checksum = manifest_for(version, archive)
+    metadata = metadata_fixture(version, archive, checksum)
+    metadata["html_url"] = metadata["html_url"].replace(broker.REPO, repo)
+    for asset in metadata["assets"]:
+        asset["browser_download_url"] = asset["browser_download_url"].replace(broker.REPO, repo)
+    names = broker.asset_names(version)
+    seen = mock_download(monkeypatch, metadata, dict(zip(names, (archive, checksum), strict=True)))
+    monkeypatch.setattr(broker, "staged_versions", lambda: [])
+    assert broker.select_available("0.5.4")[:2] == (version, "github")
+    destination = tmp_path / "ok"
+    destination.mkdir()
+    path, digest = broker.stage_package(version, "github", destination)
+    assert path.read_bytes() == archive and digest == hashlib.sha256(archive).hexdigest()
+    assert seen == [
+        f"{broker.API}/releases/latest",
+        f"{broker.API}/releases/tags/v{version}",
+        f"https://github.com/{repo}/releases/download/v{version}/SHA256SUMS",
+        f"https://github.com/{repo}/releases/download/v{version}/{names[0]}",
+    ]
+
+
+@pytest.mark.parametrize("field", ["html_url", "browser_download_url"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("https://", "http://"),
+        ("github.com/", "github.com.evil.invalid/"),
+        ("github.com/", "github.com:443/"),
+        ("github.com/", "user@github.com/"),
+        ("atem32/", "other/"),
+        ("TP-Link-OnTapo-WEB/", "TP-Link-OnTapo-WEB-other/"),
+        ("TP-Link-OnTapo-WEB/", "TP-LinK-OnTapo-WEB/"),
+        ("TP-Link-OnTapo-WEB/", "TP-Link-OnTapo-WEB/../"),
+        ("/releases/", "/RELEASES/"),
+        ("/v0.5.5", "/V0.5.5"),
+        ("/v0.5.5", "/v0.5.6"),
+        ("/releases/", "/releases/?unused="),
+        ("/releases/", "/releases/#unused"),
+    ],
+)
+def test_repository_case_exception_does_not_relax_other_url_parts(monkeypatch, field, old, new):
+    version = "0.5.5"
+    metadata = metadata_fixture(version, b"archive", b"manifest")
+    target = metadata if field == "html_url" else metadata["assets"][0]
+    assert old in target[field]
+    target[field] = target[field].replace(old, new, 1)
+    mock_download(monkeypatch, metadata)
+    with pytest.raises(broker.BrokerError, match="bridge_release_invalid"):
+        broker.release_metadata(version)
+
+
+def test_archive_filename_is_still_case_sensitive(monkeypatch):
+    metadata = metadata_fixture("0.5.5", b"archive", b"manifest")
+    asset = metadata["assets"][0]
+    asset["browser_download_url"] = asset["browser_download_url"].replace(".tar.gz", ".TAR.GZ")
+    mock_download(monkeypatch, metadata)
+    with pytest.raises(broker.BrokerError, match="bridge_release_invalid"):
+        broker.release_metadata("0.5.5")
+
+
 @pytest.fixture
 def local(tmp_path, monkeypatch):
     state = tmp_path / "state"
