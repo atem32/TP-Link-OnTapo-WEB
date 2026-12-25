@@ -17,14 +17,14 @@ Debian 12 или 13 с systemd на amd64 или arm64, в том числе в 
 Для **приватного репозитория** скачайте конкретный выпуск на компьютере, где уже выполнен вход в GitHub. Токен GitHub на сервере камеры не нужен. В новом пустом каталоге:
 
 ```sh
-gh release download v0.5.3 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.3.tar.gz
+gh release download v0.5.4 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.4.tar.gz
 sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
 Передайте эти четыре файла на контейнер через доверенный SSH-канал. В их каталоге выполните от root:
 
 ```sh
-archive=tapo-cloud-bridge-v0.5.3.tar.gz
+archive=tapo-cloud-bridge-v0.5.4.tar.gz
 sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
 ```
 
