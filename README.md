@@ -2,7 +2,7 @@
 
 Tapo Cloud Bridge is a self-hosted web client and Telegram bridge for TP-Link Tapo cameras. With a supported camera, account and OnTapo version, it can read microSD recordings over TP-Link's cloud infrastructure without Tapo Care, a VPN or a direct connection to the camera. It supports browser live view, selective camera controls, microSD playback and export, camera event labels, and automatic or manual video delivery to Telegram.
 
-[Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/TP-Link-Ontapo-WEB/releases)
+[Документация на русском](README.ru.md) · [OnTapo API coverage](docs/ontapo-api.md) · [Releases](https://github.com/atem32/TP-Link-OnTapo-WEB/releases)
 
 ## Screenshots
 
@@ -32,14 +32,14 @@ A fresh installation listens on **all IPv4 interfaces** (`0.0.0.0:8080`). Open *
 For a **private repository**, download the numbered release on a workstation already authenticated to GitHub. Do not put a GitHub access token on the camera host. In a new empty directory:
 
 ```sh
-gh release download v0.5.4 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.4.tar.gz
+gh release download v0.5.5 --repo atem32/TP-Link-OnTapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.5.tar.gz
 sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
 Transfer those four files over your trusted SSH path. From their directory on the container, as root:
 
 ```sh
-archive=tapo-cloud-bridge-v0.5.4.tar.gz
+archive=tapo-cloud-bridge-v0.5.5.tar.gz
 sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
 ```
 
@@ -53,7 +53,7 @@ apt-get update && apt-get install -y --no-install-recommends ca-certificates cur
   d=$(mktemp -d)
   trap 'rm -rf -- "$d"' EXIT
   cd "$d"
-  base=https://github.com/atem32/TP-Link-Ontapo-WEB/releases/latest/download
+  base=https://github.com/atem32/TP-Link-OnTapo-WEB/releases/latest/download
   curl -fsSLo install.sh "$base/install.sh"
   curl -fsSLo install.sh.sha256 "$base/install.sh.sha256"
   sha256sum --strict -c install.sh.sha256
