@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 umask 077
 
-repository=https://github.com/atem32/TP-Link-Ontapo-WEB
-api=https://api.github.com/repos/atem32/TP-Link-Ontapo-WEB
+repository=https://github.com/atem32/TP-Link-OnTapo-WEB
+api=https://api.github.com/repos/atem32/TP-Link-OnTapo-WEB
 root=/opt/tapo-bridge
 managed_python=$root/python-3.13
 config=/etc/tapo-bridge/bridge.env
