@@ -25,7 +25,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 ROOT = Path("/opt/tapo-bridge")
 STATE = Path("/var/lib/tapo-bridge-updates")
 DEPLOY_LOCK = Path("/run/tapo-bridge-deploy/lock")
-REPO = "atem32/TP-Link-Ontapo-WEB"
+REPO = "atem32/TP-Link-OnTapo-WEB"
 API = f"https://api.github.com/repos/{REPO}"
 GITHUB = f"https://github.com/{REPO}/releases/download"
 HOSTS = {
@@ -297,6 +297,15 @@ def download(url, destination, maximum):
     return digest.hexdigest()
 
 
+def official_release_url(url, suffix):
+    # GitHub owner/repository names are ASCII case-insensitive; the rest of
+    # the URL must match exactly. Do not normalize paths, ports or queries.
+    if not isinstance(url, str):
+        return False
+    pattern = rf"https://github\.com/(?i:{re.escape(REPO)})/{re.escape(suffix)}"
+    return re.fullmatch(pattern, url, re.ASCII) is not None
+
+
 def release_metadata(version=None):
     import io
 
@@ -320,7 +329,7 @@ def release_metadata(version=None):
     numeric(found)
     if version is not None and found != version:
         raise BrokerError("bridge_release_invalid")
-    if data.get("html_url") != f"https://github.com/{REPO}/releases/tag/v{found}":
+    if not official_release_url(data.get("html_url"), f"releases/tag/v{found}"):
         raise BrokerError("bridge_release_invalid")
     assets = data.get("assets")
     if not isinstance(assets, list):
@@ -333,7 +342,9 @@ def release_metadata(version=None):
         asset = values[0]
         if (
             asset.get("state") != "uploaded"
-            or asset.get("browser_download_url") != f"{GITHUB}/v{found}/{name}"
+            or not official_release_url(
+                asset.get("browser_download_url"), f"releases/download/v{found}/{name}"
+            )
             or type(asset.get("size")) is not int
             or not 0 < asset["size"] <= (MAX_MANIFEST if name == "SHA256SUMS" else MAX_ARCHIVE)
         ):
@@ -413,7 +424,7 @@ def stage_package(version, source, directory):
         maximum = MAX_MANIFEST if name == manifest else MAX_ARCHIVE
         with (directory / name).open("xb") as target:
             if source == "github":
-                digest = download(f"{GITHUB}/v{version}/{name}", target, maximum)
+                digest = download(metadata[name]["browser_download_url"], target, maximum)
                 expected = metadata[name].get("digest")
                 if target.tell() != metadata[name]["size"] or (
                     expected is not None and not hmac.compare_digest(expected, f"sha256:{digest}")
