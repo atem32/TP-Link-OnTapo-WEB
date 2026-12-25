@@ -32,14 +32,14 @@ A fresh installation listens on **all IPv4 interfaces** (`0.0.0.0:8080`). Open *
 For a **private repository**, download the numbered release on a workstation already authenticated to GitHub. Do not put a GitHub access token on the camera host. In a new empty directory:
 
 ```sh
-gh release download v0.5.3 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.3.tar.gz
+gh release download v0.5.4 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.4.tar.gz
 sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
 Transfer those four files over your trusted SSH path. From their directory on the container, as root:
 
 ```sh
-archive=tapo-cloud-bridge-v0.5.3.tar.gz
+archive=tapo-cloud-bridge-v0.5.4.tar.gz
 sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
 ```
 
