@@ -170,8 +170,9 @@ PY
 web_update_fixture() {
     # Never publish this fixture. Stage a synthetic next version derived solely
     # from the candidate's exact shipped source. Only its version is changed.
-    [[ $scenario == fresh && $version == 0.5.3 ]]
-    local next=0.5.4 stage=/var/lib/tapo-bridge-updates/staged/0.5.4
+    [[ $scenario == fresh && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    local next="${version%.*}.$((10#${version##*.} + 1))"
+    local stage="/var/lib/tapo-bridge-updates/staged/$next"
     install -d -o root -g root -m 0700 /var/lib/tapo-bridge-updates/staged "$stage"
     /usr/bin/python3 -I - "$archive" "$stage" "$version" "$next" <<'PY_STAGE'
 from pathlib import Path
@@ -322,7 +323,7 @@ else
         # The old release has no Bridge update socket. Confirm that a real
         # accepted HTTP rollback can disable its own listener without
         # terminating the already-running privileged connection handler.
-        /usr/bin/python3 -I - "$port" <<'PY_LEGACY_ROLLBACK'
+        /usr/bin/python3 -I - "$port" "$version" <<'PY_LEGACY_ROLLBACK'
 from http.cookiejar import CookieJar
 import json
 from pathlib import Path
@@ -342,7 +343,7 @@ def request(path, method="GET", body=None, status=200):
 assert request("/api/auth")["require_password"] is False
 request("/api/login", "POST", {})
 state = request("/api/bridge/update")
-assert state["current"] == "0.5.3" and state["previous"] == "0.5.2"
+assert state["current"] == sys.argv[2] and state["previous"] == "0.5.2"
 accepted = request("/api/bridge/update/action", "POST",
                    {"action":"rollback","version":"0.5.2","confirmed":True,"nonce":state["nonce"]},
                    status=202)
@@ -355,7 +356,7 @@ while time.monotonic() < deadline:
     if result["state"] in ("failed", "interrupted"):
         raise RuntimeError("Legacy web rollback failed or interrupted")
     if result["state"] == "success":
-        assert result["current"] == "0.5.2" and result["previous"] == "0.5.3"
+        assert result["current"] == "0.5.2" and result["previous"] == sys.argv[2]
         break
     time.sleep(2)
 else:
@@ -369,7 +370,7 @@ PY_LEGACY_ROLLBACK
         sha256sum --status -c /root/tapo-config-sums
         run_installer install.sh --archive "$archive" "$hash"
         # 0.5.2 ignores the extra access-mode fields; its login is protected.
-        # Returning to 0.5.3 restores the intentionally retained configuration.
+        # Returning to the candidate restores the intentionally retained configuration.
         health "$version" open
         fixture read ci_before_upgrade
         fixture read ci_after_upgrade
