@@ -2,7 +2,7 @@
 
 Самостоятельный веб-клиент для камер TP-Link Tapo с отправкой записей в Telegram. Если камера, учётная запись и версия OnTapo поддерживают нужные операции, Bridge получает записи microSD через облако TP-Link без Tapo Care, VPN и прямого подключения к камере.
 
-[English](README.md) · [Матрица OnTapo](docs/ontapo-api.md) · [Релизы](https://github.com/atem32/TP-Link-Ontapo-WEB/releases)
+[English](README.md) · [Матрица OnTapo](docs/ontapo-api.md) · [Релизы](https://github.com/atem32/TP-Link-OnTapo-WEB/releases)
 
 ## Системные требования
 
@@ -17,14 +17,14 @@ Debian 12 или 13 с systemd на amd64 или arm64, в том числе в 
 Для **приватного репозитория** скачайте конкретный выпуск на компьютере, где уже выполнен вход в GitHub. Токен GitHub на сервере камеры не нужен. В новом пустом каталоге:
 
 ```sh
-gh release download v0.5.4 --repo atem32/TP-Link-Ontapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.4.tar.gz
+gh release download v0.5.5 --repo atem32/TP-Link-OnTapo-WEB --pattern install.sh --pattern install.sh.sha256 --pattern SHA256SUMS --pattern tapo-cloud-bridge-v0.5.5.tar.gz
 sha256sum --strict -c install.sh.sha256 && sha256sum --strict --ignore-missing -c SHA256SUMS
 ```
 
 Передайте эти четыре файла на контейнер через доверенный SSH-канал. В их каталоге выполните от root:
 
 ```sh
-archive=tapo-cloud-bridge-v0.5.4.tar.gz
+archive=tapo-cloud-bridge-v0.5.5.tar.gz
 sha256sum --strict -c install.sh.sha256 && bash ./install.sh --archive "$archive" "$(awk -v f="./$archive" '$2==f {print $1}' SHA256SUMS)"
 ```
 
@@ -38,7 +38,7 @@ apt-get update && apt-get install -y --no-install-recommends ca-certificates cur
   d=$(mktemp -d)
   trap 'rm -rf -- "$d"' EXIT
   cd "$d"
-  base=https://github.com/atem32/TP-Link-Ontapo-WEB/releases/latest/download
+  base=https://github.com/atem32/TP-Link-OnTapo-WEB/releases/latest/download
   curl -fsSLo install.sh "$base/install.sh"
   curl -fsSLo install.sh.sha256 "$base/install.sh.sha256"
   sha256sum --strict -c install.sh.sha256

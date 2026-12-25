@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.5.5
+
+- Fix Bridge application update discovery and download after a case-only GitHub repository rename. Compare only the owner/repository name case-insensitively; retain exact HTTPS host, release tag, asset path, size, digest and manifest checks. Fetch the validated canonical asset URLs returned by GitHub.
+
 ## 0.5.4
 
 - Fix email MFA on OnTapo 0.1.0: use the verified email endpoint with the original login password and require explicit cloud success before reporting that a code was sent. The password stays only in the pending challenge in memory and is released on completion, expiry or cancellation; credentials and raw cloud replies are never logged. Newer OnTapo versions retain the upstream MFA API. See [upstream issue #1](https://github.com/noriellecruz/ontapo/issues/1).
