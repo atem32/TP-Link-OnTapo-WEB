@@ -1,10 +1,12 @@
 import asyncio
 import json
+import logging
 import re
 import sys
 import time
 from collections import defaultdict
 from datetime import datetime
+from importlib.metadata import version
 
 import httpx
 from ontapo import AuthError, CloudError, DeviceError, MFARequired, OnTapo, OnTapoError, Unauthorized
@@ -21,6 +23,42 @@ KNOWN_CHILD_CODES = {
     "cloud_permission",
 }
 TP_HOST = re.compile(r"(?:[a-z0-9-]+\.)+tplinkcloud\.com", re.IGNORECASE)
+log = logging.getLogger(__name__)
+
+
+async def _send_legacy_email_mfa(session, password):
+    """Compatibility for OnTapo 0.1.0; see upstream issue #1."""
+    from ontapo import _crypto
+
+    path = "/api/v2/account/getEmailVC4TerminalMFA"
+    body = json.dumps(
+        {
+            "appType": _crypto.APP_TYPE,
+            "cloudUserName": session.email,
+            "cloudPassword": password,
+            "MFAProcessId": session._mfa_process_id,
+            "MFAType": 2,
+            "terminalUUID": session.terminal_uuid,
+        }
+    ).encode()
+    response = await session._client.post(
+        session.account_base + path, content=body, headers=session._signed_headers(path, body)
+    )
+    if response.status_code != 200:
+        log.warning("email MFA request failed: HTTP %d", response.status_code)
+        raise AuthError("mfa_send_failed")
+    try:
+        data = response.json()
+    except ValueError:
+        log.warning("email MFA request failed: invalid JSON")
+        raise AuthError("mfa_send_failed") from None
+    code = data.get("error_code") if isinstance(data, dict) else None
+    if type(code) is not int or code != 0:
+        if type(code) is int:
+            log.warning("email MFA request failed: cloud error %d", code)
+        else:
+            log.warning("email MFA request failed: missing or invalid error code")
+        raise AuthError("mfa_send_failed")
 
 
 class Cloud:
@@ -28,6 +66,7 @@ class Cloud:
         self.vault = vault
         self.db = db
         self.client = client
+        self.legacy_email_mfa = client is OnTapo and version("ontapo") == "0.1.0"
         self.clock = clock
         self.data = vault.read("tapo")
         self.lock = asyncio.Lock()
@@ -55,6 +94,7 @@ class Cloud:
     async def cancel_mfa(self):
         if self.pending:
             pending, self.pending = self.pending, None
+            pending.pop("mfa_password", None)
             await pending["session"].aclose()
 
     async def expire_mfa(self):
@@ -86,7 +126,7 @@ class Cloud:
             except MFARequired as exc:
                 if not exc.session:
                     raise BridgeError("mfa_unavailable") from None
-                # OnTapo 0.1.0 documents email (type 2) as its verified MFA flow.
+                # Only email (type 2) is supported by this Bridge flow.
                 if 2 not in exc.supported_types:
                     await exc.session.aclose()
                     raise BridgeError("mfa_unavailable") from None
@@ -98,6 +138,10 @@ class Cloud:
                     "next": now,
                     "attempts": 0,
                 }
+                # Only the affected version needs the original password for email
+                # MFA. Keep it in memory for resends, never in the status or vault.
+                if self.legacy_email_mfa:
+                    self.pending["mfa_password"] = password
                 return self.status()
             except AuthError:
                 self.db.event("WARNING", "cloud_login_rejected")
@@ -118,13 +162,19 @@ class Cloud:
 
     async def send_code(self, method):
         async with self.lock:
+            if self.pending and self.pending["until"] <= self.clock():
+                await self.cancel_mfa()
             challenge = self.challenge()
             if method not in challenge["types"]:
                 raise BridgeError("mfa_unavailable")
             challenge["next"] = self.clock() + 60
             try:
-                await challenge["session"].send_mfa_code(method)
+                if self.legacy_email_mfa:
+                    await _send_legacy_email_mfa(challenge["session"], challenge["mfa_password"])
+                else:
+                    await challenge["session"].send_mfa_code(method)
             except (OnTapoError, httpx.HTTPError, ValueError):
+                self.db.event("WARNING", "mfa_send_failed")
                 raise BridgeError("mfa_send_failed") from None
             challenge["type"] = method
             challenge["verify_after"] = self.clock()
@@ -132,8 +182,10 @@ class Cloud:
 
     async def verify_code(self, code):
         async with self.lock:
+            if self.pending and self.pending["until"] <= self.clock():
+                await self.cancel_mfa()
             challenge = self.pending
-            if not challenge or challenge["until"] <= self.clock() or challenge["type"] is None:
+            if not challenge or challenge["type"] is None:
                 raise BridgeError("mfa_expired")
             if challenge["verify_after"] > self.clock():
                 raise BridgeError("login_cooldown")
@@ -146,8 +198,10 @@ class Cloud:
                     await self.cancel_mfa()
                     self.db.put("cloud_login_after", int(self.clock() + 120))
                 raise BridgeError("mfa_verification_failed") from None
-            self.save(challenge["session"].to_dict(), login=True)
-            await self.cancel_mfa()
+            try:
+                self.save(challenge["session"].to_dict(), login=True)
+            finally:
+                await self.cancel_mfa()
             return self.status()
 
     async def sign_out(self):
